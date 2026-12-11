@@ -80,9 +80,11 @@ For other clients, flags, config-file paths, and troubleshooting, see [INSTALL.m
 | `graph_impact_analysis` | Every type that depends on a node, directly or transitively, with its file. |
 | `graph_path_find` | The shortest dependency path between two nodes. |
 
-Graph tools take the path of the `.sln` and keep the graph up to date on their own: before
-answering, they re-extract only what changed since the last scan. The graph is saved in
-`.context-manager/<solution name>.graph.json` next to the `.sln`, so every session on that solution
+Graph tools take the path of the `.sln` and keep the graph up to date on their own: steady-state
+queries on an unchanged solution return immediately through a filesystem watcher gate, and when
+files change they verify inputs via stat equality with parallel SHA-256 fallback and re-extract
+only what changed since the last scan. The graph is saved in compact binary format at
+`.context-manager/<solution name>.graph.bin` next to the `.sln`, so every session on that solution
 shares it.
 
 ## How to use it

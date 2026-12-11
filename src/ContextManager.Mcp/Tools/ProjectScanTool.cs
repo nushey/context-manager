@@ -21,7 +21,7 @@ public sealed class ProjectScanTool
         "evaluated membership, or compilation inputs changed (plus the projects that depend on them), reusing every other contribution. " +
         "The result reports project/document coverage, unsupported languages, and skipped documents. " +
         "Persistence and in-memory publication succeed together; failed, empty, or cancelled scans preserve the previous graph. " +
-        "The graph is persisted in .context-manager/<solution name>.graph.json next to the .sln, so every session working on the solution sees the latest scan.")]
+        "The graph is persisted in .context-manager/<solution name>.graph.bin next to the .sln, so every session working on the solution sees the latest scan.")]
     public async Task<string> ProjectScanAsync(
         [Description("Absolute path to a .sln file to scan.")] string solutionPath,
         CancellationToken ct = default)
