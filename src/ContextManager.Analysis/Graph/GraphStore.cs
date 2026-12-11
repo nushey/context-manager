@@ -1,5 +1,3 @@
-using System.Text.Json;
-
 namespace ContextManager.Analysis.Graph;
 
 public class GraphStore
@@ -527,41 +525,40 @@ public class GraphStore
     public GraphSearchResult Search(IReadOnlyList<string> queries, CancellationToken ct = default) =>
         _state.SearchIndex.Search(queries, SearchMatchLimit, ct);
 
-    public string Serialize()
+    public void WriteTo(Stream stream)
     {
         var s = _state;
-        var payload = new GraphPayload(
-            s.Revision,
-            s.Baseline,
-            s.Documents.Values
-                .OrderBy(d => d.ProjectOrder)
-                .ThenBy(d => d.DocumentOrder)
-                .Select(d => new DocumentDto(d.ProjectKey, d.Path, d.Checksum, d.ProjectOrder, d.DocumentOrder, d.Nodes, d.Edges, d.Namespaces))
-                .ToList());
-
-        return JsonSerializer.Serialize(payload, AnalysisJson.Options);
+        GraphBinaryCodec.Write(stream, s.Revision, s.Baseline, s.Documents.Values);
     }
 
     /// <summary>
-    /// Replaces the current in-memory graph with the one deserialized from <paramref name="json"/>.
-    /// A payload without documents loads as an empty graph. On any throw the previous graph is left
+    /// Replaces the current in-memory graph with the one deserialized from <paramref name="stream"/>.
+    /// A payload without baseline loads as an empty graph. On any throw the previous graph is left
     /// untouched.
     /// </summary>
-    public void Deserialize(string json)
+    public void ReadFrom(Stream stream)
     {
-        var payload = JsonSerializer.Deserialize<GraphPayload>(json, AnalysisJson.Options)
-            ?? throw new JsonException("Graph payload deserialized to null.");
-
-        if (payload.Documents is null || payload.Baseline is null)
+        var decoded = GraphBinaryCodec.Read(stream);
+        if (decoded.Baseline is null)
         {
             _state = State.Empty;
             return;
         }
 
-        var documents = payload.Documents
-            .Select(d => new GraphDocumentRecord(d.Project, d.Path, d.Checksum, d.ProjectOrder, d.DocumentOrder, d.Nodes, d.Edges, d.Namespaces))
-            .ToDictionary(d => d.Key);
-        _state = new State(documents, payload.Revision, payload.Baseline);
+        _state = new State(decoded.Documents, decoded.Revision, decoded.Baseline);
+    }
+
+    public byte[] SerializeToBytes()
+    {
+        using var stream = new MemoryStream();
+        WriteTo(stream);
+        return stream.ToArray();
+    }
+
+    public void Deserialize(ReadOnlySpan<byte> data)
+    {
+        using var stream = new MemoryStream(data.ToArray(), writable: false);
+        ReadFrom(stream);
     }
 
     private static IReadOnlyList<string> BuildPath(
@@ -581,19 +578,4 @@ public class GraphStore
         path.Reverse();
         return path;
     }
-
-    private sealed record GraphPayload(
-        string? Revision,
-        GraphBaseline? Baseline,
-        List<DocumentDto>? Documents);
-
-    private sealed record DocumentDto(
-        string Project,
-        string Path,
-        string Checksum,
-        int ProjectOrder,
-        int DocumentOrder,
-        IReadOnlyList<GraphNode> Nodes,
-        IReadOnlyList<GraphEdge> Edges,
-        IReadOnlyList<string>? Namespaces = null);
 }

@@ -57,11 +57,12 @@ public class GraphSynchronizerTests : FixtureTest
     private static string Shape(GraphStore store, string root)
     {
         var builder = new StringBuilder($"C {store.NodeCount} {store.EdgeCount}\n");
-        using var json = JsonDocument.Parse(store.Serialize());
-        builder.AppendLine(json.RootElement.GetProperty("documents").GetRawText());
-        var ids = store.Documents.Values
+        var orderedDocuments = store.Documents.Values
             .OrderBy(d => d.ProjectOrder)
             .ThenBy(d => d.DocumentOrder)
+            .ToList();
+        builder.AppendLine(JsonSerializer.Serialize(orderedDocuments, AnalysisJson.Options));
+        var ids = orderedDocuments
             .SelectMany(d => d.Nodes.Select(n => n.Id).Concat(d.Edges.SelectMany(e => new[] { e.Source.Id, e.Target.Id })))
             .Distinct()
             .ToList();
@@ -85,10 +86,17 @@ public class GraphSynchronizerTests : FixtureTest
         var synchronizer = CreateSynchronizer(new GraphRegistry());
         var initial = await SyncAsync(synchronizer, directory);
         var path = GraphRegistry.GetGraphPath(Sln(directory));
-        var payload = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
-        RemoveMetadata(payload);
-        var previousJson = payload.ToJsonString();
-        File.WriteAllText(path, previousJson);
+        var strippedDocuments = initial.Graph.Documents.Values
+            .Select(d => d with
+            {
+                Namespaces = null,
+                Nodes = d.Nodes.Select(StripNode).ToList(),
+                Edges = d.Edges.Select(e => new GraphEdge(StripNode(e.Source), StripNode(e.Target), e.Type)).ToList()
+            })
+            .ToList();
+        var stripped = new GraphStore().Stage([], strippedDocuments, initial.Graph.Baseline!);
+        var previousBytes = stripped.SerializeToBytes();
+        File.WriteAllBytes(path, previousBytes);
         var registry = new GraphRegistry();
         var previous = registry.TryLoad(Sln(directory))!.Capture();
         Assert.IsFalse(previous.HasSearchMetadata);
@@ -97,36 +105,23 @@ public class GraphSynchronizerTests : FixtureTest
             () => throw new InvalidOperationException("Unavailable MSBuild")))
         {
             await Assert.ThrowsExactlyAsync<GraphSyncException>(() => failing.SynchronizeAsync(Sln(directory), false));
-            Assert.AreEqual(previousJson, File.ReadAllText(path));
-            Assert.AreEqual(previous.Serialize(), registry.TryLoad(Sln(directory))!.Serialize());
+            CollectionAssert.AreEqual(previousBytes, File.ReadAllBytes(path));
+            CollectionAssert.AreEqual(previous.SerializeToBytes(), registry.TryLoad(Sln(directory))!.SerializeToBytes());
         }
         var migratedSynchronizer = CreateSynchronizer(registry);
         var migrated = await SyncAsync(migratedSynchronizer, directory);
         Assert.IsTrue(migrated.Graph.HasSearchMetadata);
         Assert.AreEqual(initial.Graph.Documents.Count, migrated.ExtractedDocuments.Count);
         Assert.IsTrue(migrated.Changed);
-        var persisted = (File.ReadAllText(path), File.GetLastWriteTimeUtc(path));
+        var persistedBytes = File.ReadAllBytes(path);
+        var persistedTime = File.GetLastWriteTimeUtc(path);
         var unchanged = await SyncAsync(migratedSynchronizer, directory);
         Assert.AreEqual(0, unchanged.ExtractedDocuments.Count);
         Assert.IsFalse(unchanged.Changed);
-        Assert.AreEqual(persisted, (File.ReadAllText(path), File.GetLastWriteTimeUtc(path)));
+        CollectionAssert.AreEqual(persistedBytes, File.ReadAllBytes(path));
+        Assert.AreEqual(persistedTime, File.GetLastWriteTimeUtc(path));
 
-        static void RemoveMetadata(System.Text.Json.Nodes.JsonNode node)
-        {
-            if (node is System.Text.Json.Nodes.JsonObject obj)
-            {
-                obj.Remove("name");
-                obj.Remove("namespace");
-                obj.Remove("namespaces");
-                foreach (var child in obj.ToList())
-                    if (child.Value is not null)
-                        RemoveMetadata(child.Value);
-            }
-            else if (node is System.Text.Json.Nodes.JsonArray array)
-                foreach (var child in array)
-                    if (child is not null)
-                        RemoveMetadata(child);
-        }
+        static GraphNode StripNode(GraphNode node) => new(node.Id, node.Kind, node.File, null, null);
     }
 
     [TestMethod]
@@ -143,7 +138,7 @@ public class GraphSynchronizerTests : FixtureTest
             new[] { "Consumer/Client.cs", "Core/Audit.cs", "Core/Envelope.Part1.cs", "Core/Envelope.Part2.cs", "Core/Sender.cs", "Independent/Standalone.cs" },
             Relative(result, directory));
         var persisted = new GraphStore();
-        persisted.Deserialize(File.ReadAllText(GraphRegistry.GetGraphPath(Sln(directory))));
+        persisted.Deserialize(File.ReadAllBytes(GraphRegistry.GetGraphPath(Sln(directory))));
         Assert.AreEqual(result.Graph.Revision, persisted.Revision);
         Assert.IsTrue(result.Graph.TryGetNode("IncrementalFixtures.Core.Sender", out var sender));
         Assert.AreEqual(Src(directory, "Core/Sender.cs"), sender!.File);
@@ -159,13 +154,15 @@ public class GraphSynchronizerTests : FixtureTest
         await SyncAsync(synchronizer, directory);
         await SyncAsync(synchronizer, directory);
         var graphPath = GraphRegistry.GetGraphPath(Sln(directory));
-        var before = (File.GetLastWriteTimeUtc(graphPath), File.ReadAllText(graphPath));
+        var beforeTime = File.GetLastWriteTimeUtc(graphPath);
+        var beforeBytes = File.ReadAllBytes(graphPath);
 
         var result = await SyncAsync(synchronizer, directory);
 
         Assert.IsFalse(result.Changed);
         Assert.AreEqual(0, result.ExtractedDocuments.Count);
-        Assert.AreEqual(before, (File.GetLastWriteTimeUtc(graphPath), File.ReadAllText(graphPath)));
+        Assert.AreEqual(beforeTime, File.GetLastWriteTimeUtc(graphPath));
+        CollectionAssert.AreEqual(beforeBytes, File.ReadAllBytes(graphPath));
     }
 
     [TestMethod]
@@ -812,5 +809,24 @@ public class GraphSynchronizerTests : FixtureTest
         Assert.IsFalse(string.IsNullOrEmpty(propsEntry.Checksum), "obj/*.nuget.g.props must not be poisoned with empty checksum.");
         Assert.IsNotNull(propsEntry.Length);
         Assert.IsNotNull(propsEntry.LastWriteTimeUtcTicks);
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task ExistingLegacyGraphJson_IsIgnoredAndGraphBinIsCreated()
+    {
+        var directory = CopyFixture();
+        var legacyDir = Path.Combine(directory, ".context-manager");
+        Directory.CreateDirectory(legacyDir);
+        var legacyJsonPath = Path.Combine(legacyDir, "Incremental.graph.json");
+        File.WriteAllText(legacyJsonPath, "{ legacy json content }");
+
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var result = await SyncAsync(synchronizer, directory);
+
+        Assert.IsTrue(result.Changed);
+        Assert.IsTrue(File.Exists(GraphRegistry.GetGraphPath(Sln(directory))));
+        StringAssert.EndsWith(GraphRegistry.GetGraphPath(Sln(directory)), ".graph.bin");
+        Assert.AreEqual("{ legacy json content }", File.ReadAllText(legacyJsonPath));
     }
 }

@@ -18,7 +18,7 @@ public class ProjectScanToolTests : FixtureTest
     {
         var graphPath = GraphRegistry.GetGraphPath(solutionPath);
         Directory.CreateDirectory(Path.GetDirectoryName(graphPath)!);
-        File.WriteAllText(graphPath, new GraphStore().WithNode(new GraphNode("Previous", "Class")).Serialize());
+        File.WriteAllBytes(graphPath, new GraphStore().WithNode(new GraphNode("Previous", "Class")).SerializeToBytes());
     }
 
     private static bool HasPreviousGraph(string solutionPath) =>
@@ -64,7 +64,7 @@ public class ProjectScanToolTests : FixtureTest
 
         StringAssert.StartsWith(result, "Scan partial. 16 nodes, 19 edges. Coverage:");
         var persisted = new GraphStore();
-        persisted.Deserialize(await File.ReadAllTextAsync(GraphRegistry.GetGraphPath(solutionPath)));
+        persisted.Deserialize(await File.ReadAllBytesAsync(GraphRegistry.GetGraphPath(solutionPath)));
         Assert.AreEqual(16, persisted.NodeCount);
         Assert.AreEqual(19, persisted.EdgeCount);
         Assert.IsTrue(persisted.TryGetNode("IncrementalFixtures.Consumer.Client", out _));
@@ -141,12 +141,15 @@ public class ProjectScanToolTests : FixtureTest
     public async Task AtomicWriter_ReplacesExistingFileAndLeavesNoTemporaryFile()
     {
         var directory = NewTempDirectory();
-        var target = Path.Combine(directory, "graph.json");
-        await File.WriteAllTextAsync(target, "old");
+        var target = Path.Combine(directory, "graph.bin");
+        await File.WriteAllBytesAsync(target, "old"u8.ToArray());
 
-        await GraphRegistry.WriteAtomicallyAsync(target, "new", CancellationToken.None);
+        await GraphRegistry.WriteAtomicallyAsync(
+            target,
+            async (stream, ct) => await stream.WriteAsync("new"u8.ToArray(), ct),
+            CancellationToken.None);
 
-        Assert.AreEqual("new", await File.ReadAllTextAsync(target));
+        CollectionAssert.AreEqual("new"u8.ToArray(), await File.ReadAllBytesAsync(target));
         Assert.AreEqual(1, Directory.GetFiles(directory).Length);
     }
 }

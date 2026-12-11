@@ -122,7 +122,7 @@ public class GraphSearchTests
         var graph = await FixtureGraphAsync();
         var captured = graph.Capture();
         var restored = new GraphStore();
-        restored.Deserialize(graph.Serialize());
+        restored.Deserialize(graph.SerializeToBytes());
         Assert.IsTrue(restored.HasSearchMetadata);
         Assert.AreEqual(JsonSerializer.Serialize(graph.Search(["Login"])), JsonSerializer.Serialize(restored.Search(["Login"])));
         graph.Publish(Methods(1, "Changed"));

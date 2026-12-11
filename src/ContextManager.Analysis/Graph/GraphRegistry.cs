@@ -4,6 +4,11 @@ namespace ContextManager.Analysis.Graph;
 
 public class GraphRegistry
 {
+    private const int StreamBufferSize = 65_536;
+
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     private sealed class Entry
     {
         public readonly GraphStore Store = new();
@@ -17,7 +22,7 @@ public class GraphRegistry
         public void Dispose() => semaphore.Release();
     }
 
-    private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Entry> _entries = new(PathComparer);
 
     public static string GetGraphPath(string solutionPath)
     {
@@ -25,7 +30,7 @@ public class GraphRegistry
         return Path.Combine(
             Path.GetDirectoryName(fullPath) ?? string.Empty,
             ".context-manager",
-            $"{Path.GetFileNameWithoutExtension(fullPath)}.graph.json");
+            $"{Path.GetFileNameWithoutExtension(fullPath)}.graph.bin");
     }
 
     public GraphStore? TryLoad(string solutionPath)
@@ -40,7 +45,14 @@ public class GraphRegistry
         {
             if (entry.LoadedWriteTimeUtc != writeTimeUtc)
             {
-                entry.Store.Deserialize(File.ReadAllText(graphPath));
+                using var stream = new FileStream(
+                    graphPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read | FileShare.Delete,
+                    StreamBufferSize,
+                    FileOptions.SequentialScan);
+                entry.Store.ReadFrom(stream);
                 entry.LoadedWriteTimeUtc = writeTimeUtc;
             }
         }
@@ -58,7 +70,14 @@ public class GraphRegistry
     internal async Task SaveAsync(string solutionPath, GraphStore candidate, CancellationToken ct)
     {
         var graphPath = GetGraphPath(solutionPath);
-        await WriteAtomicallyAsync(graphPath, candidate.Serialize(), ct);
+        await WriteAtomicallyAsync(
+            graphPath,
+            (stream, _) =>
+            {
+                candidate.WriteTo(stream);
+                return Task.CompletedTask;
+            },
+            ct);
 
         var entry = GetEntry(graphPath);
         lock (entry.Gate)
@@ -68,7 +87,10 @@ public class GraphRegistry
         }
     }
 
-    public static async Task WriteAtomicallyAsync(string path, string content, CancellationToken ct)
+    public static async Task WriteAtomicallyAsync(
+        string path,
+        Func<Stream, CancellationToken, Task> write,
+        CancellationToken ct)
     {
         var directory = Path.GetDirectoryName(path) ?? string.Empty;
         Directory.CreateDirectory(directory);
@@ -76,7 +98,17 @@ public class GraphRegistry
 
         try
         {
-            await File.WriteAllTextAsync(temporaryPath, content, ct);
+            await using (var stream = new FileStream(
+                temporaryPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                StreamBufferSize))
+            {
+                await write(stream, ct);
+                await stream.FlushAsync(ct);
+            }
+
             if (File.Exists(path))
                 File.Replace(temporaryPath, path, null);
             else

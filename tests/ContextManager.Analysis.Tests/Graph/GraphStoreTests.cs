@@ -384,33 +384,27 @@ public class GraphStoreTests
     }
 
     [TestMethod]
-    public void Serialize_ProducesNodesAndEdgesKeys()
+    public void SerializeToBytes_WritesCmgbMagicAndFormatVersion()
     {
         var store = BuildSampleGraph();
-        var json = store.Serialize();
+        var bytes = store.SerializeToBytes();
 
-        Assert.IsTrue(json.Contains("\"nodes\""), "JSON must contain 'nodes' key");
-        Assert.IsTrue(json.Contains("\"edges\""), "JSON must contain 'edges' key");
-    }
-
-    [TestMethod]
-    public void Serialize_ContainsAllNodes()
-    {
-        var store = BuildSampleGraph();
-        var json = store.Serialize();
-
-        foreach (var id in new[] { "A", "B", "C", "D" })
-            Assert.IsTrue(json.Contains($"\"{id}\""), $"JSON must contain node id '{id}'");
+        Assert.IsTrue(bytes.Length >= 8);
+        Assert.AreEqual((byte)'C', bytes[0]);
+        Assert.AreEqual((byte)'M', bytes[1]);
+        Assert.AreEqual((byte)'G', bytes[2]);
+        Assert.AreEqual((byte)'B', bytes[3]);
+        Assert.AreEqual(1, BitConverter.ToInt32(bytes, 4));
     }
 
     [TestMethod]
     public void Deserialize_RoundTrip_PreservesNodeAndEdgeCount()
     {
         var store = BuildSampleGraph();
-        var json = store.Serialize();
+        var bytes = store.SerializeToBytes();
 
         var restored = new GraphStore();
-        restored.Deserialize(json);
+        restored.Deserialize(bytes);
 
         Assert.AreEqual(store.NodeCount, restored.NodeCount);
         Assert.AreEqual(store.EdgeCount, restored.EdgeCount);
@@ -420,10 +414,10 @@ public class GraphStoreTests
     public void Deserialize_RoundTrip_PreservesNodeKinds()
     {
         var store = BuildSampleGraph();
-        var json = store.Serialize();
+        var bytes = store.SerializeToBytes();
 
         var restored = new GraphStore();
-        restored.Deserialize(json);
+        restored.Deserialize(bytes);
 
         Assert.IsTrue(restored.TryGetNode("D", out var d));
         Assert.AreEqual("Interface", d!.Kind);
@@ -433,10 +427,10 @@ public class GraphStoreTests
     public void Deserialize_RoundTrip_GraphRemainsQueryable()
     {
         var store = BuildSampleGraph();
-        var json = store.Serialize();
+        var bytes = store.SerializeToBytes();
 
         var restored = new GraphStore();
-        restored.Deserialize(json);
+        restored.Deserialize(bytes);
 
         var path = restored.ShortestPath("A", "C");
         CollectionAssert.AreEqual(new[] { "A", "B", "C" }, path.ToList());
@@ -446,28 +440,37 @@ public class GraphStoreTests
     public void Deserialize_ReplacesExistingGraph()
     {
         var store = BuildSampleGraph();
-        var json = store.Serialize();
+        var bytes = store.SerializeToBytes();
 
         store = store.WithNode(new GraphNode("EXTRA", "Record"));
 
-        store.Deserialize(json);
+        store.Deserialize(bytes);
 
         Assert.AreEqual(4, store.NodeCount, "Deserialize must replace the graph, not merge");
         Assert.IsFalse(store.TryGetNode("EXTRA", out _));
     }
 
     [TestMethod]
-    public void Deserialize_MalformedJson_ThrowsJsonException()
+    public void Deserialize_CorruptOrUnsupportedBinary_ThrowsInvalidDataExceptionAndPreservesPriorState()
     {
-        var store = new GraphStore();
+        var store = BuildSampleGraph();
+        var valid = store.SerializeToBytes();
 
-        try
+        var wrongVersion = valid.ToArray();
+        BitConverter.GetBytes(99).CopyTo(wrongVersion, 4);
+
+        var truncated = valid[..(valid.Length / 2)];
+        var badMagic = "NOTB\x01\x00\x00\x00"u8.ToArray();
+        var negativeCount = new byte[12];
+        "CMGB"u8.CopyTo(negativeCount);
+        BitConverter.GetBytes(1).CopyTo(negativeCount, 4);
+        BitConverter.GetBytes(-5).CopyTo(negativeCount, 8);
+
+        foreach (var corrupt in new[] { badMagic, wrongVersion, truncated, negativeCount, Array.Empty<byte>() })
         {
-            store.Deserialize("{ this is not valid json");
-            Assert.Fail("Expected JsonException for malformed input.");
-        }
-        catch (JsonException)
-        {
+            Assert.ThrowsExactly<InvalidDataException>(() => store.Deserialize(corrupt));
+            Assert.AreEqual(4, store.NodeCount, "Failed deserialization must leave prior state untouched.");
+            Assert.AreEqual(4, store.EdgeCount, "Failed deserialization must leave prior state untouched.");
         }
     }
 
@@ -823,7 +826,7 @@ public class GraphStoreTests
 
         Assert.AreEqual(2, store.EdgeCount);
         var restored = new GraphStore();
-        restored.Deserialize(store.Serialize());
+        restored.Deserialize(store.SerializeToBytes());
         Assert.AreEqual(2, restored.EdgeCount);
         var neighbor = restored.GetAggregatedNeighbors("Source").Single();
         Assert.AreEqual(1, neighbor.EdgeKinds["INJECTS"]);
@@ -884,11 +887,10 @@ public class GraphStoreTests
     private static GraphDocumentRecord Doc(string path, int order, IReadOnlyList<GraphNode> nodes, IReadOnlyList<GraphEdge> edges) =>
         new("P", path, $"sum-{path}", 0, order, nodes, edges);
 
-    private static string GraphOnly(GraphStore store)
-    {
-        using var json = JsonDocument.Parse(store.Serialize());
-        return json.RootElement.GetProperty("documents").GetRawText();
-    }
+    private static string GraphOnly(GraphStore store) =>
+        JsonSerializer.Serialize(
+            store.Documents.Values.OrderBy(d => d.ProjectOrder).ThenBy(d => d.DocumentOrder).ToList(),
+            AnalysisJson.Options);
 
     [TestMethod]
     public void Serialize_NodeFile_RoundTripsAndReachesNeighbors()
@@ -897,7 +899,7 @@ public class GraphStoreTests
         store = store.WithEdge(new GraphEdge(N("A", file: "/src/A.cs"), N("B", file: "/src/B.cs"), "CALLS"));
 
         var restored = new GraphStore();
-        restored.Deserialize(store.Serialize());
+        restored.Deserialize(store.SerializeToBytes());
 
         Assert.IsTrue(restored.TryGetNode("B", out var b));
         Assert.AreEqual("/src/B.cs", b!.File);
@@ -905,12 +907,12 @@ public class GraphStoreTests
     }
 
     [TestMethod]
-    public void Deserialize_PayloadWithoutDocuments_LoadsEmptyGraph()
+    public void Deserialize_PayloadWithoutBaseline_LoadsEmptyGraph()
     {
-        const string json = """{"nodes":[{"id":"A","kind":"Class"},{"id":"B","kind":"Class"}],"edges":[{"source":"A","target":"B","type":"CALLS"}]}""";
+        var emptyBytes = new GraphStore().SerializeToBytes();
         var store = BuildSampleGraph();
 
-        store.Deserialize(json);
+        store.Deserialize(emptyBytes);
 
         Assert.AreEqual(0, store.NodeCount);
         Assert.IsNull(store.Revision);
@@ -918,20 +920,35 @@ public class GraphStoreTests
     }
 
     [TestMethod]
-    public void Stage_WithDocuments_RoundTripsProvenanceRevisionAndBaseline()
+    public void Stage_WithDocuments_RoundTripsProvenanceRevisionBaselineAndFileStats()
     {
-        var store = new GraphStore();
-        var baseline = new GraphBaseline("/s.sln", [], [new GraphTrackedFile("/s.sln", "abc")], ["/a.cs"], true);
+        var baseline = new GraphBaseline(
+            "/s.sln",
+            [new GraphProjectState("P|/p.csproj", "/p.csproj", "C#", true, "fp", [],
+                [new GraphTrackedFile("/a.cs", "h1", true, 123, 456789)],
+                [new GraphTrackedFile("/add.txt", "h2", false, 42, 987654)])],
+            [new GraphTrackedFile("/s.sln", "abc", false, 77, 111222)],
+            ["/a.cs"],
+            true,
+            ["/shared"]);
         var candidate = new GraphStore().Stage([], [Doc("/a.cs", 0, [N("A")], [new GraphEdge(N("A"), N("B"), "CALLS")])], baseline);
 
         var restored = new GraphStore();
-        restored.Deserialize(candidate.Serialize());
+        restored.Deserialize(candidate.SerializeToBytes());
 
         Assert.IsTrue(restored.Baseline!.HasWorkspaceFailures);
         Assert.AreEqual(candidate.Revision, restored.Revision);
-        Assert.AreEqual("abc", restored.Baseline!.Inputs.Single().Checksum);
+        var input = restored.Baseline!.Inputs.Single();
+        Assert.AreEqual("abc", input.Checksum);
+        Assert.AreEqual(77L, input.Length);
+        Assert.AreEqual(111222L, input.LastWriteTimeUtcTicks);
+        var doc = restored.Baseline!.Projects.Single().Documents.Single();
+        Assert.IsTrue(doc.Extracted);
+        Assert.AreEqual(123L, doc.Length);
+        Assert.AreEqual(456789L, doc.LastWriteTimeUtcTicks);
+        CollectionAssert.AreEqual(new[] { "/shared" }, restored.Baseline!.SourceRoots!.ToArray());
         Assert.AreEqual(1, restored.Documents.Count);
-        Assert.AreEqual(candidate.Serialize(), restored.Serialize());
+        CollectionAssert.AreEqual(candidate.SerializeToBytes(), restored.SerializeToBytes());
     }
 
     [TestMethod]
@@ -995,7 +1012,7 @@ public class GraphStoreTests
             [new GraphEdge(N("Caller", file: "/Second.cs"), N("Target", "Interface", "/Second.cs"), "REFERENCES")]);
         var original = new GraphStore().Stage([], [first, second], EmptyBaseline);
         var restored = new GraphStore();
-        restored.Deserialize(original.Serialize());
+        restored.Deserialize(original.SerializeToBytes());
 
         var updated = restored.Stage([first.Key], [], EmptyBaseline);
         var fresh = new GraphStore().Stage([], [second], EmptyBaseline);

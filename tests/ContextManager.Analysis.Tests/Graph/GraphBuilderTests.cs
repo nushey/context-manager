@@ -24,7 +24,7 @@ public class GraphBuilderTests
         CollectionAssert.AreEqual(new[] { "SearchFixtures.First", "SearchFixtures.Last" }, document.Namespaces!.ToArray());
         var graph = new GraphStore().Stage([], [document], GraphSearchTests.Baseline);
         var restored = new GraphStore();
-        restored.Deserialize(graph.Serialize());
+        restored.Deserialize(graph.SerializeToBytes());
         CollectionAssert.AreEqual(document.Namespaces.ToArray(), restored.Search(["SearchNamespaces"]).Results.Single().Namespaces.ToArray());
     }
 
@@ -94,6 +94,6 @@ public class GraphBuilderTests
     public void GetGraphPath_SolutionsInSameDirectory_UseSeparateFiles()
     {
         Assert.AreNotEqual(GraphRegistry.GetGraphPath("/repo/App.sln"), GraphRegistry.GetGraphPath("/repo/App.Tests.sln"));
-        Assert.AreEqual(Path.GetFullPath("/repo/.context-manager/App.graph.json"), GraphRegistry.GetGraphPath("/repo/App.sln"));
+        Assert.AreEqual(Path.GetFullPath("/repo/.context-manager/App.graph.bin"), GraphRegistry.GetGraphPath("/repo/App.sln"));
     }
 }
