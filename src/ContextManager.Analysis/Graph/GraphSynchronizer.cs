@@ -75,28 +75,26 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         if (!_watchers.TryGetValue(graphPath, out var watcher) || !watcher.IsClean)
             return false;
 
-        GraphStore? store;
         try
         {
-            store = _registry.TryLoad(solutionPath);
+            var current = _registry.TryLoad(solutionPath)?.Capture();
+            if (current is null || !current.HasSearchMetadata || current.Baseline is not { } baseline)
+                return false;
+
+            if (!watcher.IsCleanFor(current.Revision))
+                return false;
+
+            var freshness = GraphWorkspaceSession.CheckFreshness(baseline);
+            if (freshness.EvaluationChanged || freshness.ChangedFiles.Count != 0 || !watcher.IsCleanFor(current.Revision))
+                return false;
+
+            result = new GraphSyncResult(current, Report(baseline, current));
+            return true;
         }
         catch
         {
             return false;
         }
-
-        if (store is null)
-            return false;
-
-        var current = store.Capture();
-        if (!current.HasSearchMetadata || current.Baseline is not { } baseline)
-            return false;
-
-        if (!watcher.IsCleanFor(current.Revision))
-            return false;
-
-        result = new GraphSyncResult(current, Report(baseline, current));
-        return true;
     }
 
     private async Task<GraphSyncResult> SynchronizeLockedAsync(
