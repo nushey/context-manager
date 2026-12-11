@@ -57,11 +57,12 @@ public class GraphSynchronizerTests : FixtureTest
     private static string Shape(GraphStore store, string root)
     {
         var builder = new StringBuilder($"C {store.NodeCount} {store.EdgeCount}\n");
-        using var json = JsonDocument.Parse(store.Serialize());
-        builder.AppendLine(json.RootElement.GetProperty("documents").GetRawText());
-        var ids = store.Documents.Values
+        var orderedDocuments = store.Documents.Values
             .OrderBy(d => d.ProjectOrder)
             .ThenBy(d => d.DocumentOrder)
+            .ToList();
+        builder.AppendLine(JsonSerializer.Serialize(orderedDocuments, AnalysisJson.Options));
+        var ids = orderedDocuments
             .SelectMany(d => d.Nodes.Select(n => n.Id).Concat(d.Edges.SelectMany(e => new[] { e.Source.Id, e.Target.Id })))
             .Distinct()
             .ToList();
@@ -85,10 +86,17 @@ public class GraphSynchronizerTests : FixtureTest
         var synchronizer = CreateSynchronizer(new GraphRegistry());
         var initial = await SyncAsync(synchronizer, directory);
         var path = GraphRegistry.GetGraphPath(Sln(directory));
-        var payload = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
-        RemoveMetadata(payload);
-        var previousJson = payload.ToJsonString();
-        File.WriteAllText(path, previousJson);
+        var strippedDocuments = initial.Graph.Documents.Values
+            .Select(d => d with
+            {
+                Namespaces = null,
+                Nodes = d.Nodes.Select(StripNode).ToList(),
+                Edges = d.Edges.Select(e => new GraphEdge(StripNode(e.Source), StripNode(e.Target), e.Type)).ToList()
+            })
+            .ToList();
+        var stripped = new GraphStore().Stage([], strippedDocuments, initial.Graph.Baseline!);
+        var previousBytes = stripped.SerializeToBytes();
+        File.WriteAllBytes(path, previousBytes);
         var registry = new GraphRegistry();
         var previous = registry.TryLoad(Sln(directory))!.Capture();
         Assert.IsFalse(previous.HasSearchMetadata);
@@ -97,36 +105,23 @@ public class GraphSynchronizerTests : FixtureTest
             () => throw new InvalidOperationException("Unavailable MSBuild")))
         {
             await Assert.ThrowsExactlyAsync<GraphSyncException>(() => failing.SynchronizeAsync(Sln(directory), false));
-            Assert.AreEqual(previousJson, File.ReadAllText(path));
-            Assert.AreEqual(previous.Serialize(), registry.TryLoad(Sln(directory))!.Serialize());
+            CollectionAssert.AreEqual(previousBytes, File.ReadAllBytes(path));
+            CollectionAssert.AreEqual(previous.SerializeToBytes(), registry.TryLoad(Sln(directory))!.SerializeToBytes());
         }
         var migratedSynchronizer = CreateSynchronizer(registry);
         var migrated = await SyncAsync(migratedSynchronizer, directory);
         Assert.IsTrue(migrated.Graph.HasSearchMetadata);
         Assert.AreEqual(initial.Graph.Documents.Count, migrated.ExtractedDocuments.Count);
         Assert.IsTrue(migrated.Changed);
-        var persisted = (File.ReadAllText(path), File.GetLastWriteTimeUtc(path));
+        var persistedBytes = File.ReadAllBytes(path);
+        var persistedTime = File.GetLastWriteTimeUtc(path);
         var unchanged = await SyncAsync(migratedSynchronizer, directory);
         Assert.AreEqual(0, unchanged.ExtractedDocuments.Count);
         Assert.IsFalse(unchanged.Changed);
-        Assert.AreEqual(persisted, (File.ReadAllText(path), File.GetLastWriteTimeUtc(path)));
+        CollectionAssert.AreEqual(persistedBytes, File.ReadAllBytes(path));
+        Assert.AreEqual(persistedTime, File.GetLastWriteTimeUtc(path));
 
-        static void RemoveMetadata(System.Text.Json.Nodes.JsonNode node)
-        {
-            if (node is System.Text.Json.Nodes.JsonObject obj)
-            {
-                obj.Remove("name");
-                obj.Remove("namespace");
-                obj.Remove("namespaces");
-                foreach (var child in obj.ToList())
-                    if (child.Value is not null)
-                        RemoveMetadata(child.Value);
-            }
-            else if (node is System.Text.Json.Nodes.JsonArray array)
-                foreach (var child in array)
-                    if (child is not null)
-                        RemoveMetadata(child);
-        }
+        static GraphNode StripNode(GraphNode node) => new(node.Id, node.Kind, node.File, null, null);
     }
 
     [TestMethod]
@@ -143,7 +138,7 @@ public class GraphSynchronizerTests : FixtureTest
             new[] { "Consumer/Client.cs", "Core/Audit.cs", "Core/Envelope.Part1.cs", "Core/Envelope.Part2.cs", "Core/Sender.cs", "Independent/Standalone.cs" },
             Relative(result, directory));
         var persisted = new GraphStore();
-        persisted.Deserialize(File.ReadAllText(GraphRegistry.GetGraphPath(Sln(directory))));
+        persisted.Deserialize(File.ReadAllBytes(GraphRegistry.GetGraphPath(Sln(directory))));
         Assert.AreEqual(result.Graph.Revision, persisted.Revision);
         Assert.IsTrue(result.Graph.TryGetNode("IncrementalFixtures.Core.Sender", out var sender));
         Assert.AreEqual(Src(directory, "Core/Sender.cs"), sender!.File);
@@ -159,13 +154,15 @@ public class GraphSynchronizerTests : FixtureTest
         await SyncAsync(synchronizer, directory);
         await SyncAsync(synchronizer, directory);
         var graphPath = GraphRegistry.GetGraphPath(Sln(directory));
-        var before = (File.GetLastWriteTimeUtc(graphPath), File.ReadAllText(graphPath));
+        var beforeTime = File.GetLastWriteTimeUtc(graphPath);
+        var beforeBytes = File.ReadAllBytes(graphPath);
 
         var result = await SyncAsync(synchronizer, directory);
 
         Assert.IsFalse(result.Changed);
         Assert.AreEqual(0, result.ExtractedDocuments.Count);
-        Assert.AreEqual(before, (File.GetLastWriteTimeUtc(graphPath), File.ReadAllText(graphPath)));
+        Assert.AreEqual(beforeTime, File.GetLastWriteTimeUtc(graphPath));
+        CollectionAssert.AreEqual(beforeBytes, File.ReadAllBytes(graphPath));
     }
 
     [TestMethod]
@@ -674,5 +671,265 @@ public class GraphSynchronizerTests : FixtureTest
         var missing = Path.Combine(Path.GetTempPath(), $"context-manager-missing-{Guid.NewGuid():N}", "Missing.sln");
 
         Assert.IsNull(await CreateSynchronizer(new GraphRegistry()).SynchronizeAsync(missing, reevaluate: false));
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task CleanWatcher_AllowsConcurrentReadsWithoutBlockingOnWriterLock()
+    {
+        var directory = CopyFixture();
+        var registry = new GraphRegistry();
+        var synchronizer = CreateSynchronizer(registry);
+        var initial = await SyncAsync(synchronizer, directory);
+        var watcher = synchronizer.GetWatcher(Sln(directory));
+        Assert.IsNotNull(watcher);
+        Assert.IsTrue(watcher.IsActive);
+        Assert.IsFalse(watcher.IsDirty);
+
+        using var writerHold = await registry.AcquireWriterAsync(Sln(directory), CancellationToken.None);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var reads = await Task.WhenAll(
+            Enumerable.Range(0, 8)
+                .Select(_ => synchronizer.SynchronizeAsync(Sln(directory), reevaluate: false, cts.Token)));
+
+        foreach (var read in reads)
+        {
+            Assert.IsNotNull(read);
+            Assert.AreEqual(initial.Graph.Revision, read.Graph.Revision);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task FreshnessWatcher_IgnoresContextManagerEventsAndMarksDirtyOnSourceEdit()
+    {
+        var directory = CopyFixture();
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var initial = await SyncAsync(synchronizer, directory);
+        var watcher = synchronizer.GetWatcher(Sln(directory));
+        Assert.IsNotNull(watcher);
+        Assert.IsTrue(watcher.IsActive);
+        Assert.IsFalse(watcher.IsDirty);
+
+        var marker = Path.Combine(directory, ".context-manager", "transient.tmp");
+        File.WriteAllText(marker, "ignore-me");
+        File.Delete(marker);
+        await Task.Delay(100);
+        Assert.IsFalse(watcher.IsDirty, "Writes inside .context-manager must not dirty the watcher.");
+
+        Edit(directory, "Independent/Standalone.cs", "        Helper();\n", "");
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!watcher.IsDirty && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+
+        Assert.IsTrue(watcher.IsDirty, "Source file edits must mark the watcher dirty.");
+    }
+
+    [TestMethod]
+    public void FreshnessWatcher_DegradesGracefullyWhenCreationFails()
+    {
+        var directory = NewTempDirectory();
+        var sln = Path.Combine(directory, "Test.sln");
+        File.WriteAllText(sln, "");
+        var baseline = new GraphBaseline(sln, [], [], [], false);
+
+        using var watcher = GraphFreshnessWatcher.CreateForBaseline(
+            baseline,
+            (_, _) => throw new IOException("Simulated OS watcher failure"));
+
+        Assert.IsFalse(watcher.IsActive);
+        Assert.IsTrue(watcher.IsDirty);
+        Assert.IsFalse(watcher.IsCleanFor("rev1"));
+    }
+
+    [TestMethod]
+    public void Freshness_PrunesIgnoredDirectoriesAndCollapsesNestedRoots()
+    {
+        var root = NewTempDirectory();
+        var sub = Path.Combine(root, "Sub");
+        Directory.CreateDirectory(sub);
+        foreach (var ignored in new[] { "obj", "bin", ".git", ".vs", "node_modules" })
+        {
+            var dir = Path.Combine(root, ignored, "Nested");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "Ignored.cs"), "class Ignored {}");
+        }
+
+        var rootCs = Path.Combine(root, "Real.cs");
+        var subCs = Path.Combine(sub, "Child.cs");
+        var genCs = Path.Combine(root, "Auto.g.cs");
+        File.WriteAllText(rootCs, "class Real {}");
+        File.WriteAllText(subCs, "class Child {}");
+        File.WriteAllText(genCs, "class Auto {}");
+
+        var collapsed = GraphWorkspaceSession.CollapseNestedDirectories([sub, root, Path.Combine(root, "Sub")]);
+        CollectionAssert.AreEqual(new[] { Path.GetFullPath(root) }, collapsed.ToArray());
+
+        var candidates = GraphWorkspaceSession.ScanCandidateFiles(
+            [Path.Combine(root, "App.csproj"), Path.Combine(sub, "Sub.csproj")],
+            [sub],
+            notAfterUtc: null);
+
+        CollectionAssert.AreEqual(
+            new[] { Path.GetFullPath(rootCs), Path.GetFullPath(subCs) }.Order(StringComparer.Ordinal).ToArray(),
+            candidates.ToArray());
+    }
+
+    [TestMethod]
+    public void ScanInputs_ObjFilesWrittenAfterEvaluationStart_KeepNonEmptyChecksums()
+    {
+        var root = NewTempDirectory();
+        var sln = Path.Combine(root, "App.sln");
+        var projDir = Path.Combine(root, "App");
+        var objDir = Path.Combine(projDir, "obj");
+        Directory.CreateDirectory(objDir);
+        var csproj = Path.Combine(projDir, "App.csproj");
+        var assets = Path.Combine(objDir, "project.assets.json");
+        var nugetProps = Path.Combine(objDir, "App.csproj.nuget.g.props");
+
+        File.WriteAllText(sln, "");
+        File.WriteAllText(csproj, "<Project />");
+        File.WriteAllText(assets, "{}");
+        File.WriteAllText(nugetProps, "<Project />");
+
+        var evaluationStart = DateTime.UtcNow.AddMinutes(-5);
+        File.SetLastWriteTimeUtc(sln, evaluationStart.AddMinutes(-1));
+        File.SetLastWriteTimeUtc(csproj, evaluationStart.AddMinutes(-1));
+        File.SetLastWriteTimeUtc(assets, evaluationStart.AddMinutes(1));
+        File.SetLastWriteTimeUtc(nugetProps, evaluationStart.AddMinutes(1));
+
+        var inputs = GraphWorkspaceSession.ScanInputs(sln, [csproj], [nugetProps], [], evaluationStart);
+
+        var assetsEntry = inputs.Single(i => i.Path == Path.GetFullPath(assets));
+        var propsEntry = inputs.Single(i => i.Path == Path.GetFullPath(nugetProps));
+        Assert.IsFalse(string.IsNullOrEmpty(assetsEntry.Checksum), "obj/project.assets.json must not be poisoned with empty checksum.");
+        Assert.IsNotNull(assetsEntry.Length);
+        Assert.IsNotNull(assetsEntry.LastWriteTimeUtcTicks);
+        Assert.IsFalse(string.IsNullOrEmpty(propsEntry.Checksum), "obj/*.nuget.g.props must not be poisoned with empty checksum.");
+        Assert.IsNotNull(propsEntry.Length);
+        Assert.IsNotNull(propsEntry.LastWriteTimeUtcTicks);
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task ExistingLegacyGraphJson_IsIgnoredAndGraphBinIsCreated()
+    {
+        var directory = CopyFixture();
+        var legacyDir = Path.Combine(directory, ".context-manager");
+        Directory.CreateDirectory(legacyDir);
+        var legacyJsonPath = Path.Combine(legacyDir, "Incremental.graph.json");
+        File.WriteAllText(legacyJsonPath, "{ legacy json content }");
+
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var result = await SyncAsync(synchronizer, directory);
+
+        Assert.IsTrue(result.Changed);
+        Assert.IsTrue(File.Exists(GraphRegistry.GetGraphPath(Sln(directory))));
+        StringAssert.EndsWith(GraphRegistry.GetGraphPath(Sln(directory)), ".graph.bin");
+        Assert.AreEqual("{ legacy json content }", File.ReadAllText(legacyJsonPath));
+    }
+
+    [TestMethod]
+    public void SameBaseline_StructuralEquality_DetectsEveryFieldDifference()
+    {
+        var projA = new GraphProjectState("P|/p.csproj", "/p.csproj", "C#", true, "fp1", ["Ref1"],
+            [new GraphTrackedFile("/a.cs", "h1", true, 10, 100)],
+            [new GraphTrackedFile("/add.txt", "h2", false, 20, 200)]);
+        var projACopy = new GraphProjectState("P|/p.csproj", "/p.csproj", "C#", true, "fp1", ["Ref1"],
+            [new GraphTrackedFile("/a.cs", "h1", true, 10, 100)],
+            [new GraphTrackedFile("/add.txt", "h2", false, 20, 200)]);
+
+        var baseline = new GraphBaseline("/s.sln", [projA], [new GraphTrackedFile("/s.sln", "s1", false, 5, 50)], ["/a.cs"], false, ["/root"]);
+        var identical = new GraphBaseline("/s.sln", [projACopy], [new GraphTrackedFile("/s.sln", "s1", false, 5, 50)], ["/a.cs"], false, ["/root"]);
+
+        Assert.IsTrue(GraphSynchronizer.SameBaseline(baseline, identical));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { HasWorkspaceFailures = true }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { SourceRoots = null }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { CandidateFiles = ["/b.cs"] }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { Inputs = [new GraphTrackedFile("/s.sln", "s1", false, 6, 50)] }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { Projects = [projACopy with { Fingerprint = "fp2" }] }));
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task TraceEnvironmentVariable_EmitsPhaseTimingsToStderrWhenEnabled()
+    {
+        var directory = CopyFixture();
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var previousTrace = Environment.GetEnvironmentVariable("CONTEXT_MANAGER_TRACE");
+        var previousError = Console.Error;
+
+        try
+        {
+            using var enabledWriter = new StringWriter();
+            Console.SetError(enabledWriter);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", "1");
+
+            await SyncAsync(synchronizer, directory);
+            await SyncAsync(synchronizer, directory);
+
+            var traceOutput = enabledWriter.ToString();
+            StringAssert.Contains(traceOutput, "[context-manager:trace] sync");
+            StringAssert.Contains(traceOutput, "watcher=");
+            StringAssert.Contains(traceOutput, "path=cold");
+            StringAssert.Contains(traceOutput, "path=clean");
+
+            using var disabledWriter = new StringWriter();
+            Console.SetError(disabledWriter);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", null);
+
+            await SyncAsync(synchronizer, directory);
+            Assert.AreEqual(string.Empty, disabledWriter.ToString());
+        }
+        finally
+        {
+            Console.SetError(previousError);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", previousTrace);
+        }
+    }
+
+    [TestMethod]
+    public void FreshnessWatcher_IsClean_IsFalseWhileScanning()
+    {
+        var directory = NewTempDirectory();
+        var sln = Path.Combine(directory, "Test.sln");
+        File.WriteAllText(sln, "");
+        using var watcher = GraphFreshnessWatcher.CreateForSolutionDirectory(sln);
+        Assert.IsTrue(watcher.IsActive);
+
+        watcher.BeginScan();
+        Assert.IsFalse(watcher.IsDirty);
+        Assert.IsFalse(watcher.IsClean, "IsClean must be false while a scan is in progress.");
+
+        watcher.CompleteScan("rev-1");
+        Assert.IsTrue(watcher.IsClean);
+        Assert.IsTrue(watcher.IsCleanFor("rev-1"));
+    }
+
+    [TestMethod]
+    public async Task DescribeProjectAsync_WithStatNotAfterUtc_OmitsStatForRecentlyModifiedFile()
+    {
+        var directory = NewTempDirectory();
+        var filePath = Path.Combine(directory, "Edited.cs");
+        File.WriteAllText(filePath, "public class Edited {}");
+        var scanStart = DateTime.UtcNow.AddMinutes(-1);
+        File.SetLastWriteTimeUtc(filePath, scanStart.AddSeconds(10));
+
+        using var workspace = new Microsoft.CodeAnalysis.AdhocWorkspace();
+        var project = workspace.AddProject("P", Microsoft.CodeAnalysis.LanguageNames.CSharp);
+        project = workspace.AddDocument(Microsoft.CodeAnalysis.DocumentInfo.Create(
+            Microsoft.CodeAnalysis.DocumentId.CreateNewId(project.Id),
+            "Edited.cs",
+            loader: Microsoft.CodeAnalysis.TextLoader.From(Microsoft.CodeAnalysis.TextAndVersion.Create(
+                Microsoft.CodeAnalysis.Text.SourceText.From("public class Edited {}", System.Text.Encoding.UTF8, Microsoft.CodeAnalysis.Text.SourceHashAlgorithm.Sha256),
+                Microsoft.CodeAnalysis.VersionStamp.Default)),
+            filePath: filePath)).Project;
+
+        var state = await GraphWorkspaceSession.DescribeProjectAsync(project, true, _ => true, scanStart, CancellationToken.None);
+
+        var tracked = state.Documents.Single();
+        Assert.IsNull(tracked.Length);
+        Assert.IsNull(tracked.LastWriteTimeUtcTicks);
     }
 }

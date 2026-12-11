@@ -10,14 +10,22 @@ public class EdgeExtractor
     public (IReadOnlyList<GraphNode> Nodes, IReadOnlyList<GraphEdge> Edges) Extract(
         SemanticModel model,
         CompilationUnitSyntax root,
+        CancellationToken ct = default) =>
+        Extract(model, root, new NodeClassifier.CompilationCache(), ct);
+
+    internal (IReadOnlyList<GraphNode> Nodes, IReadOnlyList<GraphEdge> Edges) Extract(
+        SemanticModel model,
+        CompilationUnitSyntax root,
+        NodeClassifier.CompilationCache cache,
         CancellationToken ct = default)
     {
         var contribution = new Contribution();
+        var fallbackFilePath = cache.GetFullPath(root.SyntaxTree);
 
         foreach (var typeDecl in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
         {
             if (model.GetDeclaredSymbol(typeDecl, ct) is not INamedTypeSymbol typeSymbol
-                || NodeClassifier.NodeFor(typeSymbol, root.SyntaxTree.FilePath) is not { } sourceNode)
+                || NodeClassifier.NodeFor(typeSymbol, fallbackFilePath, cache) is not { } sourceNode)
                 continue;
 
             contribution.Declare(sourceNode);
@@ -26,11 +34,11 @@ public class EdgeExtractor
             {
                 foreach (var baseTypeSyntax in typeDecl.BaseList.Types.OfType<SimpleBaseTypeSyntax>())
                 {
-                    if (model.GetTypeInfo(baseTypeSyntax.Type, ct).Type is not INamedTypeSymbol baseSymbol || !IsSourceSymbol(baseSymbol))
+                    if (model.GetTypeInfo(baseTypeSyntax.Type, ct).Type is not INamedTypeSymbol baseSymbol || !cache.IsSourceSymbol(baseSymbol))
                         continue;
 
                     var edgeType = baseSymbol.TypeKind == TypeKind.Interface ? "IMPLEMENTS" : "INHERITS";
-                    EmitTypeEdge(baseSymbol, sourceNode, edgeType, contribution);
+                    EmitTypeEdge(baseSymbol, sourceNode, edgeType, contribution, cache);
                 }
             }
 
@@ -39,24 +47,17 @@ public class EdgeExtractor
                 foreach (var param in ctorParameters)
                 {
                     if (param.Type is not null)
-                        EmitTypeEdge(model.GetTypeInfo(param.Type, ct).Type, sourceNode, "INJECTS", contribution);
+                        EmitTypeEdge(model.GetTypeInfo(param.Type, ct).Type, sourceNode, "INJECTS", contribution, cache);
                 }
             }
 
             foreach (var constructor in typeSymbol.InstanceConstructors)
-                Contain(sourceNode, NodeClassifier.NodeFor(constructor), contribution);
+                Contain(sourceNode, NodeClassifier.NodeFor(constructor, cache: cache), contribution);
 
             foreach (var (positionalProperty, parameterType) in PositionalProperties(model, typeDecl, typeSymbol, ct))
             {
-                Contain(sourceNode, NodeClassifier.NodeFor(positionalProperty), contribution);
-                EmitTypeEdge(model.GetTypeInfo(parameterType, ct).Type, sourceNode, "REFERENCES", contribution);
-            }
-
-            foreach (var memberDecl in typeDecl.Members)
-            {
-                if (memberDecl is MethodDeclarationSyntax or PropertyDeclarationSyntax
-                    && model.GetDeclaredSymbol(memberDecl, ct) is { } memberSymbol)
-                    Contain(sourceNode, NodeClassifier.NodeFor(memberSymbol), contribution);
+                Contain(sourceNode, NodeClassifier.NodeFor(positionalProperty, cache: cache), contribution);
+                EmitTypeEdge(model.GetTypeInfo(parameterType, ct).Type, sourceNode, "REFERENCES", contribution, cache);
             }
 
             foreach (var memberDecl in typeDecl.Members)
@@ -64,55 +65,59 @@ public class EdgeExtractor
                 switch (memberDecl)
                 {
                     case MethodDeclarationSyntax methodDecl:
-                        EmitTypeEdge(model.GetTypeInfo(methodDecl.ReturnType, ct).Type, sourceNode, "REFERENCES", contribution);
+                    {
+                        var methodSymbol = model.GetDeclaredSymbol(methodDecl, ct);
+                        var methodNode = methodSymbol is not null ? NodeClassifier.NodeFor(methodSymbol, cache: cache) : null;
+                        Contain(sourceNode, methodNode, contribution);
+
+                        var returnType = model.GetTypeInfo(methodDecl.ReturnType, ct).Type;
+                        EmitTypeEdge(returnType, sourceNode, "REFERENCES", contribution, cache);
                         foreach (var param in methodDecl.ParameterList.Parameters)
                         {
                             if (param.Type is not null)
-                                EmitTypeEdge(model.GetTypeInfo(param.Type, ct).Type, sourceNode, "REFERENCES", contribution);
+                                EmitTypeEdge(model.GetTypeInfo(param.Type, ct).Type, sourceNode, "REFERENCES", contribution, cache);
+                        }
+
+                        if (methodNode is not null)
+                        {
+                            EmitTypeEdge(returnType, methodNode, "RETURNS", contribution, cache);
+                            EmitCallsFromBody(model, methodDecl.Body ?? (SyntaxNode?)methodDecl.ExpressionBody, methodNode, contribution, cache, ct);
                         }
                         break;
+                    }
                     case PropertyDeclarationSyntax propertyDecl:
-                        EmitTypeEdge(model.GetTypeInfo(propertyDecl.Type, ct).Type, sourceNode, "REFERENCES", contribution);
+                    {
+                        var propertySymbol = model.GetDeclaredSymbol(propertyDecl, ct);
+                        var propertyNode = propertySymbol is not null ? NodeClassifier.NodeFor(propertySymbol, cache: cache) : null;
+                        Contain(sourceNode, propertyNode, contribution);
+
+                        EmitTypeEdge(model.GetTypeInfo(propertyDecl.Type, ct).Type, sourceNode, "REFERENCES", contribution, cache);
+
+                        if (propertyNode is not null)
+                        {
+                            EmitCallsFromBody(model, propertyDecl.ExpressionBody, propertyNode, contribution, cache, ct);
+                            EmitCallsFromBody(model, propertyDecl.Initializer, propertyNode, contribution, cache, ct);
+                            if (propertyDecl.AccessorList is { } accessorList)
+                            {
+                                foreach (var accessor in accessorList.Accessors)
+                                    EmitCallsFromBody(model, accessor.Body ?? (SyntaxNode?)accessor.ExpressionBody, propertyNode, contribution, cache, ct);
+                            }
+                        }
                         break;
+                    }
                     case FieldDeclarationSyntax fieldDecl:
-                        EmitTypeEdge(model.GetTypeInfo(fieldDecl.Declaration.Type, ct).Type, sourceNode, "REFERENCES", contribution);
+                        EmitTypeEdge(model.GetTypeInfo(fieldDecl.Declaration.Type, ct).Type, sourceNode, "REFERENCES", contribution, cache);
+                        foreach (var variable in fieldDecl.Declaration.Variables)
+                            EmitCallsFromBody(model, variable.Initializer, sourceNode, contribution, cache, ct);
+                        break;
+                    case ConstructorDeclarationSyntax constructorDecl:
+                        EmitCallsFromBody(model, constructorDecl.Body ?? (SyntaxNode?)constructorDecl.ExpressionBody, sourceNode, contribution, cache, ct);
                         break;
                 }
             }
-
-            foreach (var methodDecl in typeDecl.Members.OfType<MethodDeclarationSyntax>())
-            {
-                if (model.GetDeclaredSymbol(methodDecl, ct) is not { } methodSymbol
-                    || NodeClassifier.NodeFor(methodSymbol) is not { } methodNode)
-                    continue;
-
-                EmitTypeEdge(model.GetTypeInfo(methodDecl.ReturnType, ct).Type, methodNode, "RETURNS", contribution);
-                EmitCallsFromBody(model, methodDecl.Body ?? (SyntaxNode?)methodDecl.ExpressionBody, methodNode, contribution, ct);
-            }
-
-            foreach (var field in typeDecl.Members.OfType<FieldDeclarationSyntax>())
-            {
-                foreach (var variable in field.Declaration.Variables)
-                    EmitCallsFromBody(model, variable.Initializer, sourceNode, contribution, ct);
-            }
-
-            foreach (var constructor in typeDecl.Members.OfType<ConstructorDeclarationSyntax>())
-                EmitCallsFromBody(model, constructor.Body ?? (SyntaxNode?)constructor.ExpressionBody, sourceNode, contribution, ct);
-
-            foreach (var property in typeDecl.Members.OfType<PropertyDeclarationSyntax>())
-            {
-                if (model.GetDeclaredSymbol(property, ct) is not { } propertySymbol
-                    || NodeClassifier.NodeFor(propertySymbol) is not { } propertyNode)
-                    continue;
-
-                EmitCallsFromBody(model, property.ExpressionBody, propertyNode, contribution, ct);
-                EmitCallsFromBody(model, property.Initializer, propertyNode, contribution, ct);
-                foreach (var accessor in property.AccessorList?.Accessors ?? [])
-                    EmitCallsFromBody(model, accessor.Body ?? (SyntaxNode?)accessor.ExpressionBody, propertyNode, contribution, ct);
-            }
         }
 
-        EmitTopLevelStatements(model, root, contribution, ct);
+        EmitTopLevelStatements(model, root, fallbackFilePath, contribution, cache, ct);
 
         return (contribution.Nodes, contribution.Edges);
     }
@@ -172,12 +177,14 @@ public class EdgeExtractor
     private static void EmitTopLevelStatements(
         SemanticModel model,
         CompilationUnitSyntax root,
+        string? fallbackFilePath,
         Contribution contribution,
+        NodeClassifier.CompilationCache cache,
         CancellationToken ct)
     {
         if (!root.Members.OfType<GlobalStatementSyntax>().Any()
             || model.GetDeclaredSymbol(root, ct) is not IMethodSymbol entryPoint
-            || NodeClassifier.NodeFor(entryPoint.ContainingType, root.SyntaxTree.FilePath) is not { } programNode)
+            || NodeClassifier.NodeFor(entryPoint.ContainingType, fallbackFilePath, cache) is not { } programNode)
             return;
 
         var parameters = string.Join(", ", entryPoint.Parameters.Select(p => p.Type.ToDisplayString()));
@@ -187,45 +194,33 @@ public class EdgeExtractor
         contribution.Declare(programNode);
         Contain(programNode, entryPointNode, contribution);
         foreach (var statement in root.Members.OfType<GlobalStatementSyntax>())
-            EmitCallsFromBody(model, statement, entryPointNode, contribution, ct);
-    }
-
-    private static bool IsSourceSymbol(ISymbol symbol)
-    {
-        if (!symbol.DeclaringSyntaxReferences.IsEmpty)
-            return true;
-
-        var canonical = NodeClassifier.Canonicalize(symbol);
-        if (!canonical.DeclaringSyntaxReferences.IsEmpty)
-            return true;
-
-        return canonical is IMethodSymbol { MethodKind: MethodKind.Constructor, ContainingType: { } constructedType }
-            && IsSourceSymbol(constructedType);
+            EmitCallsFromBody(model, statement, entryPointNode, contribution, cache, ct);
     }
 
     private static void EmitTypeEdge(
         ITypeSymbol? typeSymbol,
         GraphNode sourceNode,
         string edgeType,
-        Contribution contribution)
+        Contribution contribution,
+        NodeClassifier.CompilationCache cache)
     {
         switch (typeSymbol)
         {
             case null:
                 return;
             case IArrayTypeSymbol array:
-                EmitTypeEdge(array.ElementType, sourceNode, edgeType, contribution);
+                EmitTypeEdge(array.ElementType, sourceNode, edgeType, contribution, cache);
                 return;
             case INamedTypeSymbol { IsGenericType: true } named
                 when !named.OriginalDefinition.Equals(named, SymbolEqualityComparer.Default):
-                if (IsSourceSymbol(named.OriginalDefinition) && NodeClassifier.NodeFor(named.OriginalDefinition) is { } definitionNode)
+                if (cache.IsSourceSymbol(named.OriginalDefinition) && NodeClassifier.NodeFor(named.OriginalDefinition, cache: cache) is { } definitionNode)
                     contribution.Add(sourceNode, definitionNode, edgeType);
 
                 foreach (var typeArg in named.TypeArguments)
-                    EmitTypeEdge(typeArg, sourceNode, edgeType == "RETURNS" ? "RETURNS" : "REFERENCES", contribution);
+                    EmitTypeEdge(typeArg, sourceNode, edgeType == "RETURNS" ? "RETURNS" : "REFERENCES", contribution, cache);
                 return;
             default:
-                if (IsSourceSymbol(typeSymbol) && NodeClassifier.NodeFor(typeSymbol) is { } targetNode)
+                if (cache.IsSourceSymbol(typeSymbol) && NodeClassifier.NodeFor(typeSymbol, cache: cache) is { } targetNode)
                     contribution.Add(sourceNode, targetNode, edgeType);
                 return;
         }
@@ -236,6 +231,7 @@ public class EdgeExtractor
         SyntaxNode? body,
         GraphNode sourceNode,
         Contribution contribution,
+        NodeClassifier.CompilationCache cache,
         CancellationToken ct)
     {
         if (body is null)
@@ -244,21 +240,21 @@ public class EdgeExtractor
         foreach (var node in body.DescendantNodesAndSelf())
         {
             if (TestedType(model, node, ct) is { } testedType)
-                EmitTypeEdge(model.GetTypeInfo(testedType, ct).Type, sourceNode, "REFERENCES", contribution);
+                EmitTypeEdge(model.GetTypeInfo(testedType, ct).Type, sourceNode, "REFERENCES", contribution, cache);
 
             switch (node)
             {
                 case InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax:
                     if (model.GetSymbolInfo(node, ct).Symbol is IMethodSymbol invokedSymbol)
-                        EmitCall(invokedSymbol, sourceNode, contribution);
+                        EmitCall(invokedSymbol, sourceNode, contribution, cache);
                     break;
                 case SimpleNameSyntax name:
                     switch (model.GetSymbolInfo(name, ct).Symbol)
                     {
                         case IMethodSymbol referencedMethod:
-                            EmitCall(referencedMethod, sourceNode, contribution);
+                            EmitCall(referencedMethod, sourceNode, contribution, cache);
                             break;
-                        case IPropertySymbol property when IsSourceSymbol(property) && NodeClassifier.NodeFor(property) is { } propertyNode:
+                        case IPropertySymbol property when cache.IsSourceSymbol(property) && NodeClassifier.NodeFor(property, cache: cache) is { } propertyNode:
                             contribution.Add(sourceNode, propertyNode, "REFERENCES");
                             break;
                     }
@@ -279,20 +275,24 @@ public class EdgeExtractor
         _ => null,
     };
 
-    private static void EmitCall(IMethodSymbol invokedSymbol, GraphNode sourceNode, Contribution contribution)
+    private static void EmitCall(
+        IMethodSymbol invokedSymbol,
+        GraphNode sourceNode,
+        Contribution contribution,
+        NodeClassifier.CompilationCache cache)
     {
         if (invokedSymbol.MethodKind != MethodKind.LocalFunction
-            && IsSourceSymbol(invokedSymbol)
-            && NodeClassifier.NodeFor(invokedSymbol) is { } invokedNode)
+            && cache.IsSourceSymbol(invokedSymbol)
+            && NodeClassifier.NodeFor(invokedSymbol, cache: cache) is { } invokedNode)
             contribution.Add(sourceNode, invokedNode, "CALLS");
 
         foreach (var typeArgument in invokedSymbol.TypeArguments)
-            EmitTypeEdge(typeArgument, sourceNode, "REFERENCES", contribution);
+            EmitTypeEdge(typeArgument, sourceNode, "REFERENCES", contribution, cache);
 
         if (invokedSymbol.ContainingType is { IsGenericType: true } containingType)
         {
             foreach (var typeArgument in containingType.TypeArguments)
-                EmitTypeEdge(typeArgument, sourceNode, "REFERENCES", contribution);
+                EmitTypeEdge(typeArgument, sourceNode, "REFERENCES", contribution, cache);
         }
     }
 }
