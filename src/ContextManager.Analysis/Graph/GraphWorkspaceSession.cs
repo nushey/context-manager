@@ -245,7 +245,10 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// documents. Returns the derived solution and the selection; a null selection means the whole
     /// project.
     /// </summary>
-    public async Task<(Solution Solution, IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection)> ApplyTextChangesAsync(
+    public async Task<(
+        Solution Solution,
+        IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection,
+        IReadOnlySet<ProjectId> TouchedProjects)> ApplyTextChangesAsync(
         IReadOnlyList<string> changedFiles,
         CancellationToken ct)
     {
@@ -277,9 +280,14 @@ public sealed class GraphWorkspaceSession : IDisposable
             }
         }
 
+        var dependencyGraph = newSolution.GetProjectDependencyGraph();
+        var candidateProjects = new HashSet<ProjectId>(touchedProjects);
+        foreach (var touched in touchedProjects)
+            candidateProjects.UnionWith(dependencyGraph.GetProjectsThatTransitivelyDependOnThisProject(touched));
+
         var selection = new Dictionary<ProjectId, IReadOnlySet<DocumentId>?>();
         var generatedChanged = new List<ProjectId>();
-        foreach (var project in newSolution.Projects.Where(p => p.Language == LanguageNames.CSharp))
+        foreach (var project in newSolution.Projects.Where(p => p.Language == LanguageNames.CSharp && candidateProjects.Contains(p.Id)))
         {
             ct.ThrowIfCancellationRequested();
             var oldProject = oldSolution.GetProject(project.Id)!;
@@ -303,14 +311,13 @@ public sealed class GraphWorkspaceSession : IDisposable
                 selection[project.Id] = documents;
         }
 
-        var dependencyGraph = newSolution.GetProjectDependencyGraph();
         foreach (var dependent in generatedChanged.SelectMany(dependencyGraph.GetProjectsThatTransitivelyDependOnThisProject))
         {
             if (newSolution.GetProject(dependent)?.Language == LanguageNames.CSharp)
                 selection[dependent] = null;
         }
 
-        return (newSolution, selection);
+        return (newSolution, selection, touchedProjects);
     }
 
     /// <summary>
@@ -319,14 +326,19 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// baseline; otherwise each project that is new or whose evaluated fingerprint, references,
     /// documents, or additional files differ, plus the projects that transitively depend on a changed
     /// or removed project in either the old or the new dependency graph.
+    /// Also returns any already-described <see cref="GraphProjectState"/> entries so callers do not
+    /// re-describe projects a second time.
     /// </summary>
-    public async Task<IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?>> SelectChangedProjectsAsync(
+    public async Task<(
+        IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection,
+        IReadOnlyDictionary<string, GraphProjectState> DescribedStates)> SelectChangedProjectsAsync(
         GraphBaseline? previous,
         CancellationToken ct)
     {
         var csharpProjects = Solution.Projects.Where(p => p.Language == LanguageNames.CSharp).ToList();
+        var describedStates = new Dictionary<string, GraphProjectState>(StringComparer.Ordinal);
         if (previous is null)
-            return csharpProjects.ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null);
+            return (csharpProjects.ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null), describedStates);
 
         var previousByKey = previous.Projects.ToDictionary(p => p.Key, StringComparer.Ordinal);
         var currentKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -334,6 +346,7 @@ public sealed class GraphWorkspaceSession : IDisposable
         foreach (var project in Solution.Projects)
         {
             var state = await DescribeProjectAsync(project, false, null, ct);
+            describedStates[state.Key] = state;
             currentKeys.Add(state.Key);
             if (!previousByKey.TryGetValue(state.Key, out var old) || !SameEvaluation(old, state))
                 changedKeys.Add(state.Key);
@@ -369,9 +382,10 @@ public sealed class GraphWorkspaceSession : IDisposable
                     queue.Enqueue(dependent);
         }
 
-        return csharpProjects
+        var selection = csharpProjects
             .Where(p => changedKeys.Contains(ProjectKey(p)))
             .ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null);
+        return (selection, describedStates);
     }
 
     /// <summary>

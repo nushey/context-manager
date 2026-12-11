@@ -829,4 +829,62 @@ public class GraphSynchronizerTests : FixtureTest
         StringAssert.EndsWith(GraphRegistry.GetGraphPath(Sln(directory)), ".graph.bin");
         Assert.AreEqual("{ legacy json content }", File.ReadAllText(legacyJsonPath));
     }
+
+    [TestMethod]
+    public void SameBaseline_StructuralEquality_DetectsEveryFieldDifference()
+    {
+        var projA = new GraphProjectState("P|/p.csproj", "/p.csproj", "C#", true, "fp1", ["Ref1"],
+            [new GraphTrackedFile("/a.cs", "h1", true, 10, 100)],
+            [new GraphTrackedFile("/add.txt", "h2", false, 20, 200)]);
+        var projACopy = new GraphProjectState("P|/p.csproj", "/p.csproj", "C#", true, "fp1", ["Ref1"],
+            [new GraphTrackedFile("/a.cs", "h1", true, 10, 100)],
+            [new GraphTrackedFile("/add.txt", "h2", false, 20, 200)]);
+
+        var baseline = new GraphBaseline("/s.sln", [projA], [new GraphTrackedFile("/s.sln", "s1", false, 5, 50)], ["/a.cs"], false, ["/root"]);
+        var identical = new GraphBaseline("/s.sln", [projACopy], [new GraphTrackedFile("/s.sln", "s1", false, 5, 50)], ["/a.cs"], false, ["/root"]);
+
+        Assert.IsTrue(GraphSynchronizer.SameBaseline(baseline, identical));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { HasWorkspaceFailures = true }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { SourceRoots = null }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { CandidateFiles = ["/b.cs"] }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { Inputs = [new GraphTrackedFile("/s.sln", "s1", false, 6, 50)] }));
+        Assert.IsFalse(GraphSynchronizer.SameBaseline(baseline, identical with { Projects = [projACopy with { Fingerprint = "fp2" }] }));
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task TraceEnvironmentVariable_EmitsPhaseTimingsToStderrWhenEnabled()
+    {
+        var directory = CopyFixture();
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var previousTrace = Environment.GetEnvironmentVariable("CONTEXT_MANAGER_TRACE");
+        var previousError = Console.Error;
+
+        try
+        {
+            using var enabledWriter = new StringWriter();
+            Console.SetError(enabledWriter);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", "1");
+
+            await SyncAsync(synchronizer, directory);
+            await SyncAsync(synchronizer, directory);
+
+            var traceOutput = enabledWriter.ToString();
+            StringAssert.Contains(traceOutput, "[context-manager:trace] sync");
+            StringAssert.Contains(traceOutput, "path=cold");
+            StringAssert.Contains(traceOutput, "path=clean");
+
+            using var disabledWriter = new StringWriter();
+            Console.SetError(disabledWriter);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", null);
+
+            await SyncAsync(synchronizer, directory);
+            Assert.AreEqual(string.Empty, disabledWriter.ToString());
+        }
+        finally
+        {
+            Console.SetError(previousError);
+            Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", previousTrace);
+        }
+    }
 }

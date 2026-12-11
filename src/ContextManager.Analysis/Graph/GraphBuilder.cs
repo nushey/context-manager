@@ -32,6 +32,7 @@ public class GraphBuilder
         if (compilation is null)
             return new GraphProjectExtraction(false, documents);
 
+        var workItems = new List<(int DocumentOrder, DocumentId DocumentId, Document Document)>();
         for (var documentOrder = 0; documentOrder < project.DocumentIds.Count; documentOrder++)
         {
             ct.ThrowIfCancellationRequested();
@@ -39,9 +40,41 @@ public class GraphBuilder
             if (selectedDocuments is not null && !selectedDocuments.Contains(documentId))
                 continue;
 
-            documents[documentId] = await ExtractDocumentAsync(
-                project.GetDocument(documentId)!, compilation, projectKey, projectOrder, documentOrder, ct);
+            workItems.Add((documentOrder, documentId, project.GetDocument(documentId)!));
         }
+
+        if (workItems.Count == 0)
+            return new GraphProjectExtraction(true, documents);
+
+        var cache = new NodeClassifier.CompilationCache();
+        var results = new GraphDocumentRecord?[workItems.Count];
+
+        if (workItems.Count == 1)
+        {
+            var item = workItems[0];
+            results[0] = await ExtractDocumentAsync(
+                item.Document, compilation, projectKey, projectOrder, item.DocumentOrder, cache, ct);
+        }
+        else
+        {
+            var options = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Environment.ProcessorCount,
+                CancellationToken = ct
+            };
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, workItems.Count),
+                options,
+                async (i, token) =>
+                {
+                    var item = workItems[i];
+                    results[i] = await ExtractDocumentAsync(
+                        item.Document, compilation, projectKey, projectOrder, item.DocumentOrder, cache, token);
+                });
+        }
+
+        for (var i = 0; i < workItems.Count; i++)
+            documents[workItems[i].DocumentId] = results[i];
 
         return new GraphProjectExtraction(true, documents);
     }
@@ -52,6 +85,7 @@ public class GraphBuilder
         string projectKey,
         int projectOrder,
         int documentOrder,
+        NodeClassifier.CompilationCache cache,
         CancellationToken ct)
     {
         if (!IsSourceDocument(document.FilePath))
@@ -61,7 +95,7 @@ public class GraphBuilder
         var root = (CompilationUnitSyntax)await syntaxTree.GetRootAsync(ct);
         var text = await document.GetTextAsync(ct);
         var model = compilation.GetSemanticModel(syntaxTree);
-        var (nodes, edges) = _edgeExtractor.Extract(model, root, ct);
+        var (nodes, edges) = _edgeExtractor.Extract(model, root, cache, ct);
         var namespaces = root.DescendantNodes().OfType<BaseNamespaceDeclarationSyntax>()
             .Select(n => model.GetDeclaredSymbol(n, ct))
             .OfType<INamespaceSymbol>()
@@ -72,7 +106,7 @@ public class GraphBuilder
 
         return new GraphDocumentRecord(
             projectKey,
-            Path.GetFullPath(document.FilePath!),
+            cache.GetFullPath(syntaxTree) ?? Path.GetFullPath(document.FilePath!),
             Convert.ToHexString(text.GetChecksum().AsSpan()),
             projectOrder,
             documentOrder,

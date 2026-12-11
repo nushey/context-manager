@@ -695,4 +695,21 @@ public class EdgeExtractorTests
         Assert.IsTrue(HasEdge(edges, "Program.<Main>$(string[])", "CALLS", "EdgeCoverageFixtures.Catalog.Catalog()"), Describe(edges));
         Assert.IsTrue(HasEdge(edges, "Program.<Main>$(string[])", "CALLS", "EdgeCoverageFixtures.Catalog.Find()"), Describe(edges));
     }
+
+    [TestMethod]
+    public void Extract_SharedCompilationCache_ReusesGraphNodesAcrossDocuments()
+    {
+        var paths = new[] { SimpleServicePath, ISimpleServicePath };
+        var trees = paths.Select(p => CSharpSyntaxTree.ParseText(File.ReadAllText(p), path: p)).ToList();
+        var compilation = CSharpCompilation.Create("CacheTest", trees);
+        var cache = new NodeClassifier.CompilationCache();
+        var extractor = CreateExtractor();
+
+        var first = extractor.Extract(compilation.GetSemanticModel(trees[0]), (CompilationUnitSyntax)trees[0].GetRoot(), cache);
+        var second = extractor.Extract(compilation.GetSemanticModel(trees[1]), (CompilationUnitSyntax)trees[1].GetRoot(), cache);
+
+        var targetFromFirst = first.Edges.First(e => e.Type == "IMPLEMENTS").Target;
+        var declaredInSecond = second.Nodes.First(n => n.Id == targetFromFirst.Id);
+        Assert.IsTrue(ReferenceEquals(targetFromFirst, declaredInSecond), "Shared CompilationCache must reuse the same GraphNode instance for identical symbols.");
+    }
 }

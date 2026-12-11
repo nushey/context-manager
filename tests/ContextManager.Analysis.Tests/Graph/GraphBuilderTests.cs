@@ -96,4 +96,44 @@ public class GraphBuilderTests
         Assert.AreNotEqual(GraphRegistry.GetGraphPath("/repo/App.sln"), GraphRegistry.GetGraphPath("/repo/App.Tests.sln"));
         Assert.AreEqual(Path.GetFullPath("/repo/.context-manager/App.graph.bin"), GraphRegistry.GetGraphPath("/repo/App.sln"));
     }
+
+    [TestMethod]
+    public async Task ExtractProjectAsync_ParallelExtraction_PreservesDeterministicDocumentOrder()
+    {
+        using var workspace = new AdhocWorkspace();
+        var project = workspace.AddProject("ParallelDeterminism", LanguageNames.CSharp);
+        const int fileCount = 24;
+        for (var i = 0; i < fileCount; i++)
+        {
+            var next = (i + 1) % fileCount;
+            var code = $"namespace ParallelFixtures; public class Worker{i} {{ public void Run() => new Worker{next}().Run(); }}";
+            project = workspace.AddDocument(DocumentInfo.Create(
+                DocumentId.CreateNewId(project.Id),
+                $"Worker{i}.cs",
+                loader: TextLoader.From(TextAndVersion.Create(SourceText.From(code), VersionStamp.Default)),
+                filePath: $"/src/Worker{i}.cs")).Project;
+        }
+
+        var builder = new GraphBuilder(new EdgeExtractor());
+        var first = await builder.ExtractProjectAsync(project, "ParallelDeterminism", 0, null);
+        var second = await builder.ExtractProjectAsync(project, "ParallelDeterminism", 0, null);
+
+        Assert.IsTrue(first.Loaded);
+        Assert.AreEqual(fileCount, first.Documents.Count);
+        CollectionAssert.AreEqual(
+            Enumerable.Range(0, fileCount).ToArray(),
+            first.Documents.Values.Select(d => d!.DocumentOrder).ToArray());
+
+        var store1 = new GraphStore().Stage([], first.Documents.Values.OfType<GraphDocumentRecord>().ToList(), GraphSearchTests.Baseline);
+        var store2 = new GraphStore().Stage([], second.Documents.Values.OfType<GraphDocumentRecord>().ToList(), GraphSearchTests.Baseline);
+        Assert.AreEqual(store1.NodeCount, store2.NodeCount);
+        Assert.AreEqual(store1.EdgeCount, store2.EdgeCount);
+        for (var i = 0; i < fileCount; i++)
+        {
+            var id = $"ParallelFixtures.Worker{i}";
+            CollectionAssert.AreEqual(
+                store1.GetAggregatedNeighbors(id).Select(n => (n.Id, n.Direction)).ToArray(),
+                store2.GetAggregatedNeighbors(id).Select(n => (n.Id, n.Direction)).ToArray());
+        }
+    }
 }
