@@ -7,7 +7,7 @@ namespace ContextManager.Mcp.Tools;
 
 internal static class GraphSyncRunner
 {
-    public const string QuerySynchronizationDescription = "Before answering, the graph is synchronized: built when the solution has no graph yet, otherwise only the invalidated contributions are re-extracted; source and MSBuild input files are compared by content hash, while changes that only alter environment-dependent MSBuild evaluation are not detected (run project_scan to force re-evaluation); a failed synchronization returns the same error as project_scan and keeps the previous graph.";
+    public const string QuerySynchronizationDescription = "Before answering, the graph is synchronized: built when the solution has no graph yet, otherwise steady-state unchanged solutions return immediately via a filesystem watcher gate and dirty/cold checks verify source and MSBuild input files by exact (length, mtime) stat equality with parallel SHA-256 fallback, re-extracting only invalidated contributions; changes that only alter environment-dependent MSBuild evaluation are not detected (run project_scan to force re-evaluation); a failed synchronization returns the same error as project_scan and keeps the previous graph.";
 
     public const string QuerySolutionPathDescription = "Absolute path to the .sln whose graph to query, the same path passed to project_scan.";
 

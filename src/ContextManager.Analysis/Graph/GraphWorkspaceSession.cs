@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.CodeAnalysis;
@@ -9,6 +10,12 @@ namespace ContextManager.Analysis.Graph;
 
 public sealed class GraphWorkspaceSession : IDisposable
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private readonly MSBuildWorkspace _workspace;
 
     private GraphWorkspaceSession(
@@ -18,7 +25,8 @@ public sealed class GraphWorkspaceSession : IDisposable
         bool hasWorkspaceFailures,
         IReadOnlyList<GraphTrackedFile> inputs,
         IReadOnlyList<string> candidateFiles,
-        IReadOnlyList<string> sourceRoots)
+        IReadOnlyList<string> sourceRoots,
+        DateTime evaluationStartedUtc)
     {
         _workspace = workspace;
         SolutionPath = solutionPath;
@@ -27,6 +35,7 @@ public sealed class GraphWorkspaceSession : IDisposable
         Inputs = inputs;
         CandidateFiles = candidateFiles;
         SourceRoots = sourceRoots;
+        EvaluationStartedUtc = evaluationStartedUtc;
     }
 
     public string SolutionPath { get; }
@@ -36,8 +45,15 @@ public sealed class GraphWorkspaceSession : IDisposable
     public IReadOnlyList<string> CandidateFiles { get; }
     public IReadOnlyList<string> SourceRoots { get; }
     public string? Revision { get; private set; }
+    internal DateTime EvaluationStartedUtc { get; }
 
-    public static async Task<GraphWorkspaceSession> OpenAsync(string solutionPath, CancellationToken ct)
+    public static Task<GraphWorkspaceSession> OpenAsync(string solutionPath, CancellationToken ct) =>
+        OpenAsync(solutionPath, beforeDiskScan: null, ct);
+
+    internal static async Task<GraphWorkspaceSession> OpenAsync(
+        string solutionPath,
+        Action? beforeDiskScan,
+        CancellationToken ct)
     {
         var evaluationStartedUtc = DateTime.UtcNow;
         var workspace = MSBuildWorkspace.Create();
@@ -53,10 +69,11 @@ public sealed class GraphWorkspaceSession : IDisposable
             var solution = await workspace.OpenSolutionAsync(solutionPath, cancellationToken: ct);
             var projectFiles = solution.Projects.Select(p => p.FilePath).OfType<string>().Distinct().ToList();
             var (imports, sourceRoots) = GraphEvaluationInputs.Collect(projectFiles);
+            beforeDiskScan?.Invoke();
             var configs = new Dictionary<string, GraphTrackedFile>(StringComparer.Ordinal);
             foreach (var document in solution.Projects.SelectMany(p => p.AnalyzerConfigDocuments))
             {
-                var config = await TrackAsync(document, null, ct);
+                var config = await TrackAsync(document, null, evaluationStartedUtc, ct);
                 configs.TryAdd(config.Path, config);
             }
 
@@ -66,7 +83,15 @@ public sealed class GraphWorkspaceSession : IDisposable
                 .ToList();
             var candidates = ScanCandidateFiles(projectFiles, sourceRoots, evaluationStartedUtc);
 
-            return new GraphWorkspaceSession(workspace, solutionPath, solution, Volatile.Read(ref hasWorkspaceFailures) == 1, inputs, candidates, sourceRoots);
+            return new GraphWorkspaceSession(
+                workspace,
+                solutionPath,
+                solution,
+                Volatile.Read(ref hasWorkspaceFailures) == 1,
+                inputs,
+                candidates,
+                sourceRoots,
+                evaluationStartedUtc);
         }
         catch
         {
@@ -92,28 +117,135 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// </summary>
     public static (bool EvaluationChanged, IReadOnlyList<string> ChangedFiles) CheckFreshness(GraphBaseline baseline)
     {
-        var projectFiles = baseline.Projects.Select(p => p.FilePath).Distinct().ToList();
+        var projectFiles = baseline.Projects.Select(p => p.FilePath).Distinct(StringComparer.Ordinal).ToList();
         var sourceFiles = baseline.Projects.SelectMany(p => p.Documents).Select(d => d.Path).ToList();
-        var inputs = ScanInputs(baseline.SolutionPath, projectFiles, baseline.Inputs.Select(i => i.Path).ToList(), sourceFiles, notAfterUtc: null);
-        if (!inputs.SequenceEqual(baseline.Inputs))
+        var inputPaths = CollectInputPaths(baseline.SolutionPath, projectFiles, baseline.Inputs.Select(i => i.Path).ToList(), sourceFiles);
+        if (inputPaths.Count != baseline.Inputs.Count)
             return (true, []);
+
+        var inputsToHash = new List<GraphTrackedFile>();
+        for (var i = 0; i < inputPaths.Count; i++)
+        {
+            var expected = baseline.Inputs[i];
+            if (!string.Equals(inputPaths[i], expected.Path, StringComparison.Ordinal))
+                return (true, []);
+
+            if (string.IsNullOrEmpty(expected.Checksum))
+            {
+                if (File.Exists(expected.Path))
+                    return (true, []);
+
+                continue;
+            }
+
+            var (length, ticks) = TryGetFileStat(expected.Path);
+            if (length is null)
+                return (true, []);
+
+            if (expected.Length.HasValue &&
+                expected.LastWriteTimeUtcTicks.HasValue &&
+                length.Value == expected.Length.Value &&
+                ticks == expected.LastWriteTimeUtcTicks.Value)
+                continue;
+
+            inputsToHash.Add(expected);
+        }
+
+        if (inputsToHash.Count == 1)
+        {
+            var file = inputsToHash[0];
+            if ((HashFile(file.Path) ?? string.Empty) != file.Checksum)
+                return (true, []);
+        }
+        else if (inputsToHash.Count > 1)
+        {
+            var mismatch = 0;
+            Parallel.ForEach(inputsToHash, (file, loopState) =>
+            {
+                if (Volatile.Read(ref mismatch) != 0)
+                {
+                    loopState.Stop();
+                    return;
+                }
+
+                if ((HashFile(file.Path) ?? string.Empty) != file.Checksum)
+                {
+                    Interlocked.Exchange(ref mismatch, 1);
+                    loopState.Stop();
+                }
+            });
+
+            if (Volatile.Read(ref mismatch) != 0)
+                return (true, []);
+        }
 
         if (!ScanCandidateFiles(projectFiles, baseline.SourceRoots ?? [], notAfterUtc: null).SequenceEqual(baseline.CandidateFiles, StringComparer.Ordinal))
             return (true, []);
 
-        var changed = new List<string>();
+        var filesToHash = new List<GraphTrackedFile>();
         var checkedPaths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in baseline.Projects.SelectMany(p => p.Documents.Concat(p.AdditionalFiles)))
         {
             if (!checkedPaths.Add(file.Path))
                 continue;
 
-            var checksum = HashFile(file.Path);
+            var (length, ticks) = TryGetFileStat(file.Path);
+            if (length is null)
+                return (true, []);
+
+            if (file.Length.HasValue &&
+                file.LastWriteTimeUtcTicks.HasValue &&
+                length.Value == file.Length.Value &&
+                ticks == file.LastWriteTimeUtcTicks.Value)
+                continue;
+
+            filesToHash.Add(file);
+        }
+
+        if (filesToHash.Count == 0)
+            return (false, []);
+
+        if (filesToHash.Count == 1)
+        {
+            var single = filesToHash[0];
+            var checksum = HashFile(single.Path);
             if (checksum is null)
                 return (true, []);
 
+            return (false, checksum != single.Checksum ? [single.Path] : []);
+        }
+
+        var changedFlags = new bool[filesToHash.Count];
+        var missing = 0;
+        Parallel.For(0, filesToHash.Count, (i, loopState) =>
+        {
+            if (Volatile.Read(ref missing) != 0)
+            {
+                loopState.Stop();
+                return;
+            }
+
+            var file = filesToHash[i];
+            var checksum = HashFile(file.Path);
+            if (checksum is null)
+            {
+                Interlocked.Exchange(ref missing, 1);
+                loopState.Stop();
+                return;
+            }
+
             if (checksum != file.Checksum)
-                changed.Add(file.Path);
+                changedFlags[i] = true;
+        });
+
+        if (Volatile.Read(ref missing) != 0)
+            return (true, []);
+
+        var changed = new List<string>();
+        for (var i = 0; i < filesToHash.Count; i++)
+        {
+            if (changedFlags[i])
+                changed.Add(filesToHash[i].Path);
         }
 
         return (false, changed);
@@ -127,7 +259,10 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// documents. Returns the derived solution and the selection; a null selection means the whole
     /// project.
     /// </summary>
-    public async Task<(Solution Solution, IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection)> ApplyTextChangesAsync(
+    public async Task<(
+        Solution Solution,
+        IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection,
+        IReadOnlySet<ProjectId> TouchedProjects)> ApplyTextChangesAsync(
         IReadOnlyList<string> changedFiles,
         CancellationToken ct)
     {
@@ -159,9 +294,14 @@ public sealed class GraphWorkspaceSession : IDisposable
             }
         }
 
+        var dependencyGraph = newSolution.GetProjectDependencyGraph();
+        var candidateProjects = new HashSet<ProjectId>(touchedProjects);
+        foreach (var touched in touchedProjects)
+            candidateProjects.UnionWith(dependencyGraph.GetProjectsThatTransitivelyDependOnThisProject(touched));
+
         var selection = new Dictionary<ProjectId, IReadOnlySet<DocumentId>?>();
         var generatedChanged = new List<ProjectId>();
-        foreach (var project in newSolution.Projects.Where(p => p.Language == LanguageNames.CSharp))
+        foreach (var project in newSolution.Projects.Where(p => p.Language == LanguageNames.CSharp && candidateProjects.Contains(p.Id)))
         {
             ct.ThrowIfCancellationRequested();
             var oldProject = oldSolution.GetProject(project.Id)!;
@@ -185,14 +325,13 @@ public sealed class GraphWorkspaceSession : IDisposable
                 selection[project.Id] = documents;
         }
 
-        var dependencyGraph = newSolution.GetProjectDependencyGraph();
         foreach (var dependent in generatedChanged.SelectMany(dependencyGraph.GetProjectsThatTransitivelyDependOnThisProject))
         {
             if (newSolution.GetProject(dependent)?.Language == LanguageNames.CSharp)
                 selection[dependent] = null;
         }
 
-        return (newSolution, selection);
+        return (newSolution, selection, touchedProjects);
     }
 
     /// <summary>
@@ -201,21 +340,27 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// baseline; otherwise each project that is new or whose evaluated fingerprint, references,
     /// documents, or additional files differ, plus the projects that transitively depend on a changed
     /// or removed project in either the old or the new dependency graph.
+    /// Also returns any already-described <see cref="GraphProjectState"/> entries so callers do not
+    /// re-describe projects a second time.
     /// </summary>
-    public async Task<IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?>> SelectChangedProjectsAsync(
+    public async Task<(
+        IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> Selection,
+        IReadOnlyDictionary<string, GraphProjectState> DescribedStates)> SelectChangedProjectsAsync(
         GraphBaseline? previous,
         CancellationToken ct)
     {
         var csharpProjects = Solution.Projects.Where(p => p.Language == LanguageNames.CSharp).ToList();
+        var describedStates = new Dictionary<string, GraphProjectState>(StringComparer.Ordinal);
         if (previous is null)
-            return csharpProjects.ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null);
+            return (csharpProjects.ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null), describedStates);
 
         var previousByKey = previous.Projects.ToDictionary(p => p.Key, StringComparer.Ordinal);
         var currentKeys = new HashSet<string>(StringComparer.Ordinal);
         var changedKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var project in Solution.Projects)
         {
-            var state = await DescribeProjectAsync(project, false, null, ct);
+            var state = await DescribeProjectAsync(project, false, null, EvaluationStartedUtc, ct);
+            describedStates[state.Key] = state;
             currentKeys.Add(state.Key);
             if (!previousByKey.TryGetValue(state.Key, out var old) || !SameEvaluation(old, state))
                 changedKeys.Add(state.Key);
@@ -251,9 +396,10 @@ public sealed class GraphWorkspaceSession : IDisposable
                     queue.Enqueue(dependent);
         }
 
-        return csharpProjects
+        var selection = csharpProjects
             .Where(p => changedKeys.Contains(ProjectKey(p)))
             .ToDictionary(p => p.Id, _ => (IReadOnlySet<DocumentId>?)null);
+        return (selection, describedStates);
     }
 
     /// <summary>
@@ -261,10 +407,18 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// checksums come from the loaded texts, so they match exactly what was extracted.
     /// <paramref name="loaded"/> and <paramref name="extracted"/> carry extraction outcomes.
     /// </summary>
-    public static async Task<GraphProjectState> DescribeProjectAsync(
+    public static Task<GraphProjectState> DescribeProjectAsync(
         Project project,
         bool loaded,
         Func<string, bool>? extracted,
+        CancellationToken ct) =>
+        DescribeProjectAsync(project, loaded, extracted, statNotAfterUtc: null, ct);
+
+    internal static async Task<GraphProjectState> DescribeProjectAsync(
+        Project project,
+        bool loaded,
+        Func<string, bool>? extracted,
+        DateTime? statNotAfterUtc,
         CancellationToken ct)
     {
         var documents = new List<GraphTrackedFile>();
@@ -272,10 +426,10 @@ public sealed class GraphWorkspaceSession : IDisposable
         if (project.Language == LanguageNames.CSharp)
         {
             foreach (var document in project.Documents)
-                documents.Add(await TrackAsync(document, extracted, ct));
+                documents.Add(await TrackAsync(document, extracted, statNotAfterUtc, ct));
 
             foreach (var document in project.AdditionalDocuments)
-                additionalFiles.Add(await TrackAsync(document, null, ct));
+                additionalFiles.Add(await TrackAsync(document, null, statNotAfterUtc, ct));
         }
 
         return new GraphProjectState(
@@ -299,7 +453,13 @@ public sealed class GraphWorkspaceSession : IDisposable
     {
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
             return Convert.ToHexString(SHA256.HashData(stream));
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
@@ -308,19 +468,119 @@ public sealed class GraphWorkspaceSession : IDisposable
         }
     }
 
+    internal static (long? Length, long? LastWriteTimeUtcTicks) TryGetFileStat(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+                return (null, null);
+
+            return (info.Length, info.LastWriteTimeUtc.Ticks);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+        {
+            return (null, null);
+        }
+    }
+
+    internal static (string? Checksum, long? Length, long? LastWriteTimeUtcTicks) HashFileWithStat(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+                return (null, null, null);
+
+            var length = info.Length;
+            var ticks = info.LastWriteTimeUtc.Ticks;
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+            return (Convert.ToHexString(SHA256.HashData(stream)), length, ticks);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (null, null, null);
+        }
+    }
+
+    internal static IReadOnlyList<string> CollapseNestedDirectories(IEnumerable<string> directories)
+    {
+        var normalized = directories
+            .Where(d => !string.IsNullOrEmpty(d))
+            .Select(d => TrimDirectorySeparator(Path.GetFullPath(d)))
+            .Where(Directory.Exists)
+            .Distinct(PathComparer)
+            .OrderBy(d => d.Length)
+            .ThenBy(d => d, PathComparer)
+            .ToList();
+
+        var roots = new List<string>(normalized.Count);
+        foreach (var candidate in normalized)
+        {
+            var covered = false;
+            foreach (var root in roots)
+            {
+                if (IsSameOrSubdirectory(candidate, root))
+                {
+                    covered = true;
+                    break;
+                }
+            }
+
+            if (!covered)
+                roots.Add(candidate);
+        }
+
+        return roots;
+    }
+
+    internal static bool IsSameOrSubdirectory(string candidate, string root)
+    {
+        if (candidate.Equals(root, PathComparison))
+            return true;
+
+        if (!candidate.StartsWith(root, PathComparison))
+            return false;
+
+        return root.EndsWith(Path.DirectorySeparatorChar) ||
+               root.EndsWith(Path.AltDirectorySeparatorChar) ||
+               candidate[root.Length] == Path.DirectorySeparatorChar ||
+               candidate[root.Length] == Path.AltDirectorySeparatorChar;
+    }
+
     private static bool SameEvaluation(GraphProjectState old, GraphProjectState current) =>
         old.FilePath == current.FilePath &&
         old.Language == current.Language &&
         old.Fingerprint == current.Fingerprint &&
         old.ProjectReferences.SequenceEqual(current.ProjectReferences, StringComparer.Ordinal) &&
         old.Documents.Select(d => (d.Path, d.Checksum)).SequenceEqual(current.Documents.Select(d => (d.Path, d.Checksum))) &&
-        old.AdditionalFiles.SequenceEqual(current.AdditionalFiles);
+        old.AdditionalFiles.Select(d => (d.Path, d.Checksum)).SequenceEqual(current.AdditionalFiles.Select(d => (d.Path, d.Checksum)));
 
-    private static async Task<GraphTrackedFile> TrackAsync(TextDocument document, Func<string, bool>? extracted, CancellationToken ct)
+    private static async Task<GraphTrackedFile> TrackAsync(
+        TextDocument document,
+        Func<string, bool>? extracted,
+        DateTime? statNotAfterUtc,
+        CancellationToken ct)
     {
         var path = Path.GetFullPath(document.FilePath ?? document.Name);
+        var (length, ticks) = TryGetFileStat(path);
+        if (statNotAfterUtc is not null &&
+            !IsUnderObjDirectory(path) &&
+            ticks.HasValue &&
+            ticks.Value >= statNotAfterUtc.Value.Ticks)
+        {
+            length = null;
+            ticks = null;
+        }
+
         var text = await document.GetTextAsync(ct);
-        return new GraphTrackedFile(path, Convert.ToHexString(text.GetChecksum().AsSpan()), extracted?.Invoke(path) ?? false);
+        return new GraphTrackedFile(path, Convert.ToHexString(text.GetChecksum().AsSpan()), extracted?.Invoke(path) ?? false, length, ticks);
     }
 
     private static async Task<IReadOnlyList<(string Path, string Checksum)>> GeneratedChecksumsAsync(Project project, CancellationToken ct)
@@ -374,12 +634,11 @@ public sealed class GraphWorkspaceSession : IDisposable
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
     }
 
-    private static IReadOnlyList<GraphTrackedFile> ScanInputs(
+    internal static IReadOnlyList<string> CollectInputPaths(
         string solutionPath,
         IReadOnlyList<string> projectFiles,
         IReadOnlyList<string> evaluatedImports,
-        IReadOnlyList<string> sourceFiles,
-        DateTime? notAfterUtc)
+        IReadOnlyList<string> sourceFiles)
     {
         var paths = new List<string> { Path.GetFullPath(solutionPath) };
         var seen = new HashSet<string>(paths, StringComparer.Ordinal);
@@ -405,57 +664,189 @@ public sealed class GraphWorkspaceSession : IDisposable
             for (var directory = Path.GetDirectoryName(Path.GetFullPath(source)); directory is not null; directory = Path.GetDirectoryName(directory))
                 configDirectories.Add(directory);
 
+        var configMatches = new List<string>();
+        var buildMatches = new List<string>();
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = false,
+            IgnoreInaccessible = true,
+            AttributesToSkip = 0
+        };
+
         foreach (var directory in configDirectories.Order(StringComparer.Ordinal))
         {
             if (!Directory.Exists(directory))
                 continue;
 
-            foreach (var file in Directory.EnumerateFiles(directory, ".editorconfig").Concat(Directory.EnumerateFiles(directory, "*.globalconfig")).Order(StringComparer.Ordinal))
-                if (seen.Add(file))
-                    paths.Add(file);
+            var includeBuild = directories.Contains(directory);
+            List<string>? dirConfigs = null;
+            List<string>? dirBuilds = null;
+
+            var enumerable = new FileSystemEnumerable<(string? FullPath, bool IsConfig, bool IsBuild)>(
+                directory,
+                (ref FileSystemEntry entry) =>
+                {
+                    if (entry.IsDirectory)
+                        return (null, false, false);
+
+                    var name = entry.FileName;
+                    var isConfig = IsConfigFileName(name);
+                    var isBuild = includeBuild && IsBuildFileName(name);
+                    return isConfig || isBuild ? (entry.ToFullPath(), isConfig, isBuild) : (null, false, false);
+                },
+                options);
+
+            foreach (var match in enumerable)
+            {
+                if (match.FullPath is null)
+                    continue;
+
+                if (match.IsConfig)
+                {
+                    dirConfigs ??= [];
+                    dirConfigs.Add(match.FullPath);
+                }
+
+                if (match.IsBuild)
+                {
+                    dirBuilds ??= [];
+                    dirBuilds.Add(match.FullPath);
+                }
+            }
+
+            if (dirConfigs is not null)
+            {
+                dirConfigs.Sort(StringComparer.Ordinal);
+                configMatches.AddRange(dirConfigs);
+            }
+
+            if (dirBuilds is not null)
+            {
+                dirBuilds.Sort(StringComparer.Ordinal);
+                buildMatches.AddRange(dirBuilds);
+            }
         }
 
-        foreach (var directory in directories.Order(StringComparer.Ordinal))
-        {
-            if (!Directory.Exists(directory))
-                continue;
+        foreach (var file in configMatches)
+            if (seen.Add(file))
+                paths.Add(file);
 
-            var files = Directory.EnumerateFiles(directory, "*.props")
-                .Concat(Directory.EnumerateFiles(directory, "*.targets"))
-                .Concat(Directory.EnumerateFiles(directory, "global.json"))
-                .Order(StringComparer.Ordinal);
-            foreach (var file in files)
-                if (seen.Add(file))
-                    paths.Add(file);
-        }
+        foreach (var file in buildMatches)
+            if (seen.Add(file))
+                paths.Add(file);
 
         foreach (var import in evaluatedImports.Where(i => !seen.Contains(i)).Order(StringComparer.Ordinal))
             if (seen.Add(import))
                 paths.Add(import);
 
-        return paths
-            .Select(path => new GraphTrackedFile(path, IsStable(path, notAfterUtc) ? HashFile(path) ?? string.Empty : string.Empty))
-            .ToList();
+        return paths;
     }
 
-    private static IReadOnlyList<string> ScanCandidateFiles(IReadOnlyList<string> projectFiles, IReadOnlyList<string> sourceRoots, DateTime? notAfterUtc)
+    internal static IReadOnlyList<GraphTrackedFile> ScanInputs(
+        string solutionPath,
+        IReadOnlyList<string> projectFiles,
+        IReadOnlyList<string> evaluatedImports,
+        IReadOnlyList<string> sourceFiles,
+        DateTime? notAfterUtc)
     {
-        var directories = projectFiles
-            .Select(p => Path.GetDirectoryName(Path.GetFullPath(p))!)
-            .Concat(sourceRoots)
-            .Where(Directory.Exists)
-            .Distinct(StringComparer.Ordinal);
+        var paths = CollectInputPaths(solutionPath, projectFiles, evaluatedImports, sourceFiles);
+        var tracked = new GraphTrackedFile[paths.Count];
 
-        return directories
-            .SelectMany(d => Directory.EnumerateFiles(d, "*.cs", SearchOption.AllDirectories))
-            .Select(Path.GetFullPath)
-            .Where(GraphBuilder.IsSourceDocument)
-            .Where(path => IsStable(path, notAfterUtc))
-            .Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.Ordinal)
-            .ToList();
+        if (paths.Count <= 1)
+        {
+            for (var i = 0; i < paths.Count; i++)
+                tracked[i] = TrackInputPath(paths[i], notAfterUtc);
+        }
+        else
+        {
+            Parallel.For(0, paths.Count, i => tracked[i] = TrackInputPath(paths[i], notAfterUtc));
+        }
+
+        return tracked;
     }
+
+    private static GraphTrackedFile TrackInputPath(string path, DateTime? notAfterUtc)
+    {
+        if (!IsStableInput(path, notAfterUtc))
+            return new GraphTrackedFile(path, string.Empty);
+
+        var (checksum, length, ticks) = HashFileWithStat(path);
+        return new GraphTrackedFile(path, checksum ?? string.Empty, false, length, ticks);
+    }
+
+    internal static IReadOnlyList<string> ScanCandidateFiles(IReadOnlyList<string> projectFiles, IReadOnlyList<string> sourceRoots, DateTime? notAfterUtc)
+    {
+        var roots = CollapseNestedDirectories(
+            projectFiles
+                .Select(p => Path.GetDirectoryName(Path.GetFullPath(p))!)
+                .Concat(sourceRoots));
+
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = 0
+        };
+
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var root in roots)
+        {
+            var enumerable = new FileSystemEnumerable<string>(
+                root,
+                (ref FileSystemEntry entry) => entry.ToFullPath(),
+                options)
+            {
+                ShouldRecursePredicate = (ref FileSystemEntry entry) => !IsPrunedDirectory(entry.FileName),
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                    !entry.IsDirectory &&
+                    entry.FileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) &&
+                    !entry.FileName.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+            };
+
+            foreach (var path in enumerable)
+            {
+                var fullPath = Path.GetFullPath(path);
+                if (GraphBuilder.IsSourceDocument(fullPath) && IsStable(fullPath, notAfterUtc))
+                    found.Add(fullPath);
+            }
+        }
+
+        var result = found.ToList();
+        result.Sort(StringComparer.Ordinal);
+        return result;
+    }
+
+    private static bool IsPrunedDirectory(ReadOnlySpan<char> name) =>
+        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals(".vs", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("node_modules", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsUnderObjDirectory(string path) =>
+        path.Replace('\\', '/').Contains("/obj/", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsStableInput(string path, DateTime? notAfterUtc) =>
+        notAfterUtc is null || IsUnderObjDirectory(path) || File.GetLastWriteTimeUtc(path) < notAfterUtc.Value;
 
     private static bool IsStable(string path, DateTime? notAfterUtc) =>
         notAfterUtc is null || File.GetLastWriteTimeUtc(path) < notAfterUtc.Value;
+
+    internal static bool IsConfigFileName(ReadOnlySpan<char> fileName) =>
+        fileName.Equals(".editorconfig", PathComparison) ||
+        fileName.EndsWith(".globalconfig", PathComparison);
+
+    internal static bool IsBuildFileName(ReadOnlySpan<char> fileName) =>
+        fileName.EndsWith(".props", PathComparison) ||
+        fileName.EndsWith(".targets", PathComparison) ||
+        fileName.Equals("global.json", PathComparison);
+
+    internal static string TrimDirectorySeparator(string directory)
+    {
+        var root = Path.GetPathRoot(directory);
+        if (string.Equals(directory, root, PathComparison))
+            return directory;
+
+        return directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
 }

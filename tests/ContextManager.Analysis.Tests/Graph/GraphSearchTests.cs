@@ -122,7 +122,7 @@ public class GraphSearchTests
         var graph = await FixtureGraphAsync();
         var captured = graph.Capture();
         var restored = new GraphStore();
-        restored.Deserialize(graph.Serialize());
+        restored.Deserialize(graph.SerializeToBytes());
         Assert.IsTrue(restored.HasSearchMetadata);
         Assert.AreEqual(JsonSerializer.Serialize(graph.Search(["Login"])), JsonSerializer.Serialize(restored.Search(["Login"])));
         graph.Publish(Methods(1, "Changed"));
@@ -142,5 +142,54 @@ public class GraphSearchTests
         Assert.IsTrue(target.FileMatched);
         Assert.AreEqual("N", target.Namespaces.Single());
         Assert.AreEqual(method.Id, target.Methods.Single().NodeId);
+    }
+
+    [TestMethod]
+    public async Task SearchIndex_IsLazilyBuiltOncePerSnapshot()
+    {
+        var graph = await FixtureGraphAsync();
+        Assert.IsFalse(graph.IsSearchIndexCreated, "Search index must not be built before the first search.");
+
+        var first = graph.Search(["Login"]);
+        Assert.IsTrue(graph.IsSearchIndexCreated);
+
+        var second = graph.Search(["Login"]);
+        Assert.AreEqual(JsonSerializer.Serialize(first), JsonSerializer.Serialize(second));
+
+        var next = graph.Stage([], [new GraphDocumentRecord("p", "/test/New.cs", "", 0, 99, [], [], [])], Baseline);
+        Assert.IsFalse(next.IsSearchIndexCreated, "A new staged snapshot must build its own search index lazily.");
+    }
+
+    [TestMethod]
+    public void SearchIndex_ShortTermLinearFallback_PreservesExactBeforePartialAndOrder()
+    {
+        var first = new GraphDocumentRecord("p", "/test/Alpha.cs", "", 0, 0,
+            [
+                new GraphNode("N.C.GoFast()", "Method", "/test/Alpha.cs", "GoFast", "N"),
+                new GraphNode("N.C.Go()", "Method", "/test/Alpha.cs", "Go", "N")
+            ], [], ["N"]);
+        var second = new GraphDocumentRecord("p", "/test/Go.cs", "", 0, 1,
+            [new GraphNode("N.D.Cargo()", "Method", "/test/Go.cs", "Cargo", "N")], [], ["N"]);
+        var graph = new GraphStore().Stage([], [first, second], Baseline);
+
+        var result = graph.Search(["go"]);
+
+        Assert.IsFalse(result.Truncated);
+        Assert.AreEqual(2, result.Results.Count);
+        Assert.AreEqual("/test/Alpha.cs", result.Results[0].File);
+        CollectionAssert.AreEqual(new[] { "Go", "GoFast" }, result.Results[0].Methods.Select(m => m.Name).ToArray());
+        Assert.AreEqual("/test/Go.cs", result.Results[1].File);
+        Assert.IsTrue(result.Results[1].FileMatched);
+        CollectionAssert.AreEqual(new[] { "Cargo" }, result.Results[1].Methods.Select(m => m.Name).ToArray());
+    }
+
+    [TestMethod]
+    public async Task SearchIndex_Cancellation_ThrowsOperationCanceledException()
+    {
+        var graph = await FixtureGraphAsync();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.ThrowsExactly<OperationCanceledException>(() => graph.Search(["Login"], cts.Token));
     }
 }

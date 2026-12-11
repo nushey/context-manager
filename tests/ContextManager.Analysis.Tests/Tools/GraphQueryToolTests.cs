@@ -25,7 +25,7 @@ public class GraphQueryToolTests : FixtureTest
     {
         var graphPath = GraphRegistry.GetGraphPath(solutionPath);
         Directory.CreateDirectory(Path.GetDirectoryName(graphPath)!);
-        File.WriteAllText(graphPath, store.Serialize());
+        File.WriteAllBytes(graphPath, store.SerializeToBytes());
     }
 
     [TestMethod]
