@@ -1060,4 +1060,23 @@ public class GraphStoreTests
         Assert.IsTrue(captured.TryGetNode("A", out _));
         Assert.IsFalse(captured.TryGetNode("X", out _));
     }
+
+    [TestMethod]
+    public void HasSearchMetadata_IsPrecomputedForCompleteAndMissingMetadata()
+    {
+        var complete = new GraphStore().Stage([], [
+            new GraphDocumentRecord("P", "/A.cs", "", 0, 0, [new GraphNode("N.A", "Class", "/A.cs", "A", "N")], [], ["N"])
+        ], EmptyBaseline);
+        Assert.IsTrue(complete.HasSearchMetadata);
+
+        var missingNamespaces = new GraphStore().Stage([], [
+            new GraphDocumentRecord("P", "/A.cs", "", 0, 0, [new GraphNode("N.A", "Class", "/A.cs", "A", "N")], [], null)
+        ], EmptyBaseline);
+        Assert.IsFalse(missingNamespaces.HasSearchMetadata);
+
+        var missingNodeName = new GraphStore().Stage([], [
+            new GraphDocumentRecord("P", "/A.cs", "", 0, 0, [new GraphNode("N.A", "Class", "/A.cs", null, "N")], [], ["N"])
+        ], EmptyBaseline);
+        Assert.IsFalse(missingNodeName.HasSearchMetadata);
+    }
 }

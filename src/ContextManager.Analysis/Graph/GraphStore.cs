@@ -4,7 +4,9 @@ namespace ContextManager.Analysis.Graph;
 
 public class GraphStore
 {
-    private readonly record struct EdgeKey(string Source, string Target, string Type);
+    private readonly record struct IntEdgeKey(int Source, int Target, GraphEdgeKind Kind);
+
+    private readonly record struct CompactEdge(int Target, GraphEdgeKind Kind);
 
     private sealed class State
     {
@@ -12,6 +14,8 @@ public class GraphStore
             new Dictionary<(string ProjectKey, string Path), GraphDocumentRecord>(),
             null,
             null);
+
+        private readonly Lazy<GraphSearchIndex> _searchIndex;
 
         public State(
             IReadOnlyDictionary<(string ProjectKey, string Path), GraphDocumentRecord> documents,
@@ -22,51 +26,134 @@ public class GraphStore
             Revision = revision;
             Baseline = baseline;
 
-            var references = new Dictionary<string, GraphNode>(StringComparer.Ordinal);
-            var edges = new HashSet<EdgeKey>();
+            var nodeIndexById = new Dictionary<string, int>(StringComparer.Ordinal);
+            var nodesList = new List<GraphNode>();
+
+            // Pass 1a: declared nodes first (first declaration wins, preserving document encounter order).
             foreach (var document in Documents.Values)
             {
                 foreach (var node in document.Nodes)
-                    Nodes.TryAdd(node.Id, node);
-
-                foreach (var edge in document.Edges)
                 {
-                    references.TryAdd(edge.Source.Id, edge.Source);
-                    references.TryAdd(edge.Target.Id, edge.Target);
-
-                    var key = new EdgeKey(edge.Source.Id, edge.Target.Id, edge.Type);
-                    if (!edges.Add(key))
-                        continue;
-
-                    Append(Out, key.Source, key);
-                    Append(In, key.Target, key);
-                    if (key.Type == "CONTAINS")
-                        OwnerByMember.TryAdd(key.Target, key.Source);
+                    if (nodeIndexById.TryAdd(node.Id, nodesList.Count))
+                        nodesList.Add(node);
                 }
             }
 
-            foreach (var (id, node) in references)
-                Nodes.TryAdd(id, node);
+            // Pass 1b: edge-only reference nodes afterwards in first-edge-encounter order.
+            foreach (var document in Documents.Values)
+            {
+                foreach (var edge in document.Edges)
+                {
+                    if (nodeIndexById.TryAdd(edge.Source.Id, nodesList.Count))
+                        nodesList.Add(edge.Source);
 
-            EdgeCount = edges.Count;
+                    if (nodeIndexById.TryAdd(edge.Target.Id, nodesList.Count))
+                        nodesList.Add(edge.Target);
+                }
+            }
+
+            var nodeCount = nodesList.Count;
+            Nodes = nodesList.ToArray();
+            NodeIndexById = nodeIndexById;
+
+            // Pass 2: deduplicate edges, compute CSR degrees, and record first CONTAINS owner.
+            var uniqueEdgeSet = new HashSet<IntEdgeKey>();
+            var uniqueEdges = new List<IntEdgeKey>();
+            var outDegrees = new int[nodeCount];
+            var inDegrees = new int[nodeCount];
+            var ownerByMember = new int[nodeCount];
+            Array.Fill(ownerByMember, -1);
+
+            foreach (var document in Documents.Values)
+            {
+                foreach (var edge in document.Edges)
+                {
+                    var src = nodeIndexById[edge.Source.Id];
+                    var dst = nodeIndexById[edge.Target.Id];
+                    var kind = GraphEdgeKindExtensions.Parse(edge.Type);
+                    var key = new IntEdgeKey(src, dst, kind);
+                    if (!uniqueEdgeSet.Add(key))
+                        continue;
+
+                    uniqueEdges.Add(key);
+                    outDegrees[src]++;
+                    inDegrees[dst]++;
+                    if (kind == GraphEdgeKind.Contains && ownerByMember[dst] == -1)
+                        ownerByMember[dst] = src;
+                }
+            }
+
+            // Pass 3: populate flat CSR arrays preserving first-encounter edge order.
+            var outOffsets = new int[nodeCount + 1];
+            var inOffsets = new int[nodeCount + 1];
+            for (var i = 0; i < nodeCount; i++)
+            {
+                outOffsets[i + 1] = outOffsets[i] + outDegrees[i];
+                inOffsets[i + 1] = inOffsets[i] + inDegrees[i];
+            }
+
+            var outEdges = new CompactEdge[uniqueEdges.Count];
+            var inEdges = new CompactEdge[uniqueEdges.Count];
+            var outWrite = new int[nodeCount];
+            var inWrite = new int[nodeCount];
+            Array.Copy(outOffsets, outWrite, nodeCount);
+            Array.Copy(inOffsets, inWrite, nodeCount);
+
+            foreach (var edge in uniqueEdges)
+            {
+                outEdges[outWrite[edge.Source]++] = new CompactEdge(edge.Target, edge.Kind);
+                inEdges[inWrite[edge.Target]++] = new CompactEdge(edge.Source, edge.Kind);
+            }
+
+            OutOffsets = outOffsets;
+            OutEdges = outEdges;
+            InOffsets = inOffsets;
+            InEdges = inEdges;
+            OwnerByMember = ownerByMember;
+            EdgeCount = uniqueEdges.Count;
+
+            var hasSearchMetadata = true;
+            foreach (var document in Documents.Values)
+            {
+                if (document.Namespaces is null)
+                {
+                    hasSearchMetadata = false;
+                    break;
+                }
+            }
+
+            if (hasSearchMetadata)
+            {
+                foreach (var node in Nodes)
+                {
+                    if (node.Name is null)
+                    {
+                        hasSearchMetadata = false;
+                        break;
+                    }
+                }
+            }
+
+            HasSearchMetadata = hasSearchMetadata;
+            _searchIndex = new Lazy<GraphSearchIndex>(
+                () => GraphSearchIndex.Build(Documents.Values, Nodes),
+                LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
         public IReadOnlyDictionary<(string ProjectKey, string Path), GraphDocumentRecord> Documents { get; }
         public string? Revision { get; }
         public GraphBaseline? Baseline { get; }
-        public Dictionary<string, GraphNode> Nodes { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, List<EdgeKey>> Out { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, List<EdgeKey>> In { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, string> OwnerByMember { get; } = new(StringComparer.Ordinal);
+        public GraphNode[] Nodes { get; }
+        public Dictionary<string, int> NodeIndexById { get; }
+        public int[] OutOffsets { get; }
+        public CompactEdge[] OutEdges { get; }
+        public int[] InOffsets { get; }
+        public CompactEdge[] InEdges { get; }
+        public int[] OwnerByMember { get; }
         public int EdgeCount { get; }
-
-        private static void Append(Dictionary<string, List<EdgeKey>> index, string id, EdgeKey key)
-        {
-            if (!index.TryGetValue(id, out var keys))
-                index[id] = keys = [];
-
-            keys.Add(key);
-        }
+        public bool HasSearchMetadata { get; }
+        public GraphSearchIndex SearchIndex => _searchIndex.Value;
+        public bool IsSearchIndexCreated => _searchIndex.IsValueCreated;
     }
 
     private const int SearchMatchLimit = 50;
@@ -83,7 +170,7 @@ public class GraphStore
         _state = state;
     }
 
-    public int NodeCount => _state.Nodes.Count;
+    public int NodeCount => _state.Nodes.Length;
     public int EdgeCount => _state.EdgeCount;
 
     internal string? Revision => _state.Revision;
@@ -91,13 +178,21 @@ public class GraphStore
 
     internal IReadOnlyDictionary<(string ProjectKey, string Path), GraphDocumentRecord> Documents => _state.Documents;
 
-    internal bool HasSearchMetadata => _state.Documents.Values.All(d => d.Namespaces is not null)
-        && _state.Nodes.Values.All(n => n.Name is not null);
+    internal bool HasSearchMetadata => _state.HasSearchMetadata;
+
+    internal bool IsSearchIndexCreated => _state.IsSearchIndexCreated;
 
     public bool TryGetNode(string id, out GraphNode? node)
     {
-        node = NodeOf(_state, id);
-        return node is not null;
+        var s = _state;
+        if (s.NodeIndexById.TryGetValue(id, out var idx))
+        {
+            node = s.Nodes[idx];
+            return true;
+        }
+
+        node = null;
+        return false;
     }
 
     /// <summary>
@@ -144,60 +239,73 @@ public class GraphStore
     public IReadOnlyList<GraphNeighbor> GetAggregatedNeighbors(string nodeId, CancellationToken ct = default)
     {
         var s = _state;
-        if (!s.Nodes.ContainsKey(nodeId))
+        if (!s.NodeIndexById.TryGetValue(nodeId, out var startIdx))
             return [];
 
-        var scope = new List<string> { nodeId };
-        if (!IsMemberNode(s, nodeId))
-            scope.AddRange(GetContainedMembers(s, nodeId));
+        var scope = new List<int> { startIdx };
+        if (s.OwnerByMember[startIdx] == -1)
+            AppendContainedMembers(s, startIdx, scope);
 
-        var scopeSet = new HashSet<string>(scope, StringComparer.Ordinal);
-        var entries = new List<(GraphNode Node, string Direction, Dictionary<string, int> EdgeKinds)>();
-        var indexByKey = new Dictionary<(string Id, string Direction), int>();
+        var scopeSet = new HashSet<int>(scope);
+        var entries = new List<(int NodeIdx, string Direction, Dictionary<string, int> EdgeKinds)>();
+        var indexByKey = new Dictionary<(int NodeIdx, int Dir), int>();
 
-        void Accumulate(string neighborId, string edgeType, string direction)
+        void Accumulate(int neighborIdx, GraphEdgeKind edgeKind, int dirCode, string direction)
         {
-            var rolledId = IsMemberNode(s, neighborId) ? GetDeclaringTypeId(s, neighborId) ?? neighborId : neighborId;
-            var key = (rolledId, direction);
+            var owner = s.OwnerByMember[neighborIdx];
+            var rolledIdx = owner != -1 ? owner : neighborIdx;
+            var key = (rolledIdx, dirCode);
 
             if (!indexByKey.TryGetValue(key, out var idx))
             {
                 idx = entries.Count;
                 indexByKey[key] = idx;
-                entries.Add((NodeOf(s, rolledId)!, direction, new Dictionary<string, int>(StringComparer.Ordinal)));
+                entries.Add((rolledIdx, direction, new Dictionary<string, int>(StringComparer.Ordinal)));
             }
 
+            var edgeType = edgeKind.ToEdgeType();
             var kinds = entries[idx].EdgeKinds;
             kinds[edgeType] = kinds.TryGetValue(edgeType, out var count) ? count + 1 : 1;
         }
 
-        foreach (var scopeId in scope)
+        foreach (var scopeIdx in scope)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var edge in OutEdges(s, scopeId))
+            var start = s.OutOffsets[scopeIdx];
+            var end = s.OutOffsets[scopeIdx + 1];
+            for (var i = start; i < end; i++)
             {
-                if (edge.Type == "CONTAINS" || scopeSet.Contains(edge.Target))
+                var edge = s.OutEdges[i];
+                if (edge.Kind == GraphEdgeKind.Contains || scopeSet.Contains(edge.Target))
                     continue;
 
-                Accumulate(edge.Target, edge.Type, "out");
+                Accumulate(edge.Target, edge.Kind, 0, "out");
             }
         }
 
-        foreach (var scopeId in scope)
+        foreach (var scopeIdx in scope)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var edge in InEdges(s, scopeId))
+            var start = s.InOffsets[scopeIdx];
+            var end = s.InOffsets[scopeIdx + 1];
+            for (var i = start; i < end; i++)
             {
-                if (edge.Type == "CONTAINS" || scopeSet.Contains(edge.Source))
+                var edge = s.InEdges[i];
+                if (edge.Kind == GraphEdgeKind.Contains || scopeSet.Contains(edge.Target))
                     continue;
 
-                Accumulate(edge.Source, edge.Type, "in");
+                Accumulate(edge.Target, edge.Kind, 1, "in");
             }
         }
 
-        return entries
-            .Select(e => new GraphNeighbor(e.Node.Id, e.Node.Kind, e.Direction, e.EdgeKinds, e.Node.File))
-            .ToList();
+        var result = new List<GraphNeighbor>(entries.Count);
+        foreach (var entry in entries)
+        {
+            var node = s.Nodes[entry.NodeIdx];
+            result.Add(new GraphNeighbor(node.Id, node.Kind, entry.Direction, entry.EdgeKinds, node.File));
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -217,28 +325,61 @@ public class GraphStore
         CancellationToken ct = default)
     {
         var s = _state;
-        if (!s.Nodes.ContainsKey(nodeId))
+        if (!s.NodeIndexById.TryGetValue(nodeId, out var startIdx))
             return [];
 
-        var seeds = new List<string> { nodeId };
-        seeds.AddRange(GetContainedMembers(s, nodeId));
-
-        foreach (var iface in GetImplementedInterfaces(s, nodeId))
-        {
-            seeds.Add(iface);
-            seeds.AddRange(GetContainedMembers(s, iface));
-        }
-
-        var seedIds = new HashSet<string>(seeds, StringComparer.Ordinal);
-        var visited = new HashSet<string>(seeds, StringComparer.Ordinal);
-        var queue = new Queue<string>(seeds);
-        var reportedTypes = new HashSet<string>(StringComparer.Ordinal);
+        var edgeMask = GraphEdgeKindExtensions.ToBitMask(edgeTypes);
+        var nodeCount = s.Nodes.Length;
+        var seedIds = new bool[nodeCount];
+        var visited = new bool[nodeCount];
+        var reportedTypes = new bool[nodeCount];
+        var queue = new Queue<int>();
         var result = new List<string>();
 
-        void Record(string reportId)
+        void EnqueueSeed(int idx)
         {
-            if (!seedIds.Contains(reportId) && reportedTypes.Add(reportId))
-                result.Add(reportId);
+            seedIds[idx] = true;
+            if (!visited[idx])
+            {
+                visited[idx] = true;
+                queue.Enqueue(idx);
+            }
+        }
+
+        void EnqueueContainedSeeds(int typeIdx)
+        {
+            var start = s.OutOffsets[typeIdx];
+            var end = s.OutOffsets[typeIdx + 1];
+            for (var i = start; i < end; i++)
+            {
+                var edge = s.OutEdges[i];
+                if (edge.Kind == GraphEdgeKind.Contains && s.OwnerByMember[edge.Target] == typeIdx)
+                    EnqueueSeed(edge.Target);
+            }
+        }
+
+        EnqueueSeed(startIdx);
+        EnqueueContainedSeeds(startIdx);
+
+        var startOutBegin = s.OutOffsets[startIdx];
+        var startOutEnd = s.OutOffsets[startIdx + 1];
+        for (var i = startOutBegin; i < startOutEnd; i++)
+        {
+            var edge = s.OutEdges[i];
+            if (edge.Kind == GraphEdgeKind.Implements)
+            {
+                EnqueueSeed(edge.Target);
+                EnqueueContainedSeeds(edge.Target);
+            }
+        }
+
+        void Record(int reportIdx)
+        {
+            if (!seedIds[reportIdx] && !reportedTypes[reportIdx])
+            {
+                reportedTypes[reportIdx] = true;
+                result.Add(s.Nodes[reportIdx].Id);
+            }
         }
 
         while (queue.Count > 0)
@@ -246,90 +387,96 @@ public class GraphStore
             var current = queue.Dequeue();
             ct.ThrowIfCancellationRequested();
 
-            foreach (var iface in GetImplementedInterfaces(s, current))
+            var outStart = s.OutOffsets[current];
+            var outEnd = s.OutOffsets[current + 1];
+            for (var i = outStart; i < outEnd; i++)
             {
-                if (!visited.Add(iface))
+                var edge = s.OutEdges[i];
+                if (edge.Kind != GraphEdgeKind.Implements)
                     continue;
 
-                queue.Enqueue(iface);
-                seedIds.Add(iface);
+                var iface = edge.Target;
+                if (visited[iface])
+                    continue;
 
-                foreach (var member in GetContainedMembers(s, iface))
+                visited[iface] = true;
+                queue.Enqueue(iface);
+                seedIds[iface] = true;
+
+                var ifaceOutStart = s.OutOffsets[iface];
+                var ifaceOutEnd = s.OutOffsets[iface + 1];
+                for (var j = ifaceOutStart; j < ifaceOutEnd; j++)
                 {
-                    if (visited.Add(member))
+                    var memberEdge = s.OutEdges[j];
+                    if (memberEdge.Kind == GraphEdgeKind.Contains &&
+                        s.OwnerByMember[memberEdge.Target] == iface &&
+                        !visited[memberEdge.Target])
                     {
-                        queue.Enqueue(member);
-                        seedIds.Add(member);
+                        visited[memberEdge.Target] = true;
+                        queue.Enqueue(memberEdge.Target);
+                        seedIds[memberEdge.Target] = true;
                     }
                 }
             }
 
-            foreach (var implementor in GetImplementors(s, current))
+            var inStart = s.InOffsets[current];
+            var inEnd = s.InOffsets[current + 1];
+            for (var i = inStart; i < inEnd; i++)
             {
-                if (!visited.Add(implementor))
+                var edge = s.InEdges[i];
+                if (edge.Kind != GraphEdgeKind.Implements)
                     continue;
 
+                var implementor = edge.Target;
+                if (visited[implementor])
+                    continue;
+
+                visited[implementor] = true;
                 queue.Enqueue(implementor);
 
-                var reportId = IsMemberNode(s, implementor)
-                    ? GetDeclaringTypeId(s, implementor) ?? implementor
-                    : implementor;
-
-                Record(reportId);
+                var owner = s.OwnerByMember[implementor];
+                Record(owner != -1 ? owner : implementor);
             }
 
-            foreach (var edge in InEdges(s, current))
+            for (var i = inStart; i < inEnd; i++)
             {
-                if (!edgeTypes.Contains(edge.Type))
+                var edge = s.InEdges[i];
+                if ((edgeMask & (1 << (int)edge.Kind)) == 0)
                     continue;
 
-                var caller = edge.Source;
-
-                if (!visited.Add(caller))
+                var caller = edge.Target;
+                if (visited[caller])
                     continue;
 
+                visited[caller] = true;
                 queue.Enqueue(caller);
 
-                var owner = IsMemberNode(s, caller) ? GetDeclaringTypeId(s, caller) : null;
-                var reportId = owner ?? caller;
+                var owner = s.OwnerByMember[caller];
+                var reportIdx = owner != -1 ? owner : caller;
+                Record(reportIdx);
 
-                Record(reportId);
-
-                if (owner is not null && visited.Add(owner))
+                if (owner != -1 && !visited[owner])
+                {
+                    visited[owner] = true;
                     queue.Enqueue(owner);
+                }
             }
         }
 
         return result;
     }
 
-    private static IEnumerable<string> GetContainedMembers(State state, string typeId) =>
-        OutEdges(state, typeId)
-            .Where(e => e.Type == "CONTAINS" && GetDeclaringTypeId(state, e.Target) == typeId)
-            .Select(e => e.Target);
-
-    private static IEnumerable<string> GetImplementedInterfaces(State state, string typeId) =>
-        OutEdges(state, typeId)
-            .Where(e => e.Type == "IMPLEMENTS")
-            .Select(e => e.Target);
-
-    private static IEnumerable<string> GetImplementors(State state, string typeId) =>
-        InEdges(state, typeId)
-            .Where(e => e.Type == "IMPLEMENTS")
-            .Select(e => e.Source);
-
-    private static bool IsMemberNode(State state, string nodeId) => state.OwnerByMember.ContainsKey(nodeId);
-
-    private static string? GetDeclaringTypeId(State state, string memberId) =>
-        state.OwnerByMember.GetValueOrDefault(memberId);
-
-    private static GraphNode? NodeOf(State state, string id) => state.Nodes.GetValueOrDefault(id);
-
-    private static IEnumerable<EdgeKey> OutEdges(State state, string id) =>
-        state.Out.TryGetValue(id, out var edges) ? edges : [];
-
-    private static IEnumerable<EdgeKey> InEdges(State state, string id) =>
-        state.In.TryGetValue(id, out var edges) ? edges : [];
+    private static void AppendContainedMembers(State state, int typeIdx, List<int> destination)
+    {
+        var start = state.OutOffsets[typeIdx];
+        var end = state.OutOffsets[typeIdx + 1];
+        for (var i = start; i < end; i++)
+        {
+            var edge = state.OutEdges[i];
+            if (edge.Kind == GraphEdgeKind.Contains && state.OwnerByMember[edge.Target] == typeIdx)
+                destination.Add(edge.Target);
+        }
+    }
 
     /// <summary>
     /// Returns the ordered node IDs forming the directed shortest path from source to target
@@ -338,126 +485,47 @@ public class GraphStore
     public IReadOnlyList<string> ShortestPath(string sourceId, string targetId, CancellationToken ct = default)
     {
         var s = _state;
-        if (!s.Nodes.ContainsKey(sourceId) || !s.Nodes.ContainsKey(targetId))
+        if (!s.NodeIndexById.TryGetValue(sourceId, out var sourceIdx) ||
+            !s.NodeIndexById.TryGetValue(targetId, out var targetIdx))
             return [];
 
-        if (sourceId == targetId)
+        if (sourceIdx == targetIdx)
             return [sourceId];
 
-        var queue = new Queue<string>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { sourceId };
-        var previous = new Dictionary<string, string>(StringComparer.Ordinal);
-        queue.Enqueue(sourceId);
+        var nodeCount = s.Nodes.Length;
+        var visited = new bool[nodeCount];
+        var previous = new int[nodeCount];
+        var queue = new Queue<int>();
+        visited[sourceIdx] = true;
+        queue.Enqueue(sourceIdx);
 
         while (queue.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
             var current = queue.Dequeue();
 
-            foreach (var edge in OutEdges(s, current))
+            var start = s.OutOffsets[current];
+            var end = s.OutOffsets[current + 1];
+            for (var i = start; i < end; i++)
             {
-                if (!visited.Add(edge.Target))
+                var next = s.OutEdges[i].Target;
+                if (visited[next])
                     continue;
 
-                previous[edge.Target] = current;
-                if (edge.Target == targetId)
-                    return BuildPath(sourceId, targetId, previous);
+                visited[next] = true;
+                previous[next] = current;
+                if (next == targetIdx)
+                    return BuildPath(s.Nodes, sourceIdx, targetIdx, previous);
 
-                queue.Enqueue(edge.Target);
+                queue.Enqueue(next);
             }
         }
 
         return [];
     }
 
-    public GraphSearchResult Search(IReadOnlyList<string> queries, CancellationToken ct = default)
-    {
-        var state = _state;
-        var files = new Dictionary<string, (List<string> Namespaces, HashSet<string> NamespaceSet, List<GraphNode> Methods)>(StringComparer.Ordinal);
-        foreach (var document in state.Documents.Values)
-        {
-            ct.ThrowIfCancellationRequested();
-            AddFile(document.Path, document.Namespaces ?? []);
-        }
-
-        foreach (var node in state.Nodes.Values)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (node.File is not { } path)
-                continue;
-
-            AddFile(path, node.Namespace is { } ns ? [ns] : []);
-            if (node.Kind == NodeClassifier.MethodNodeKind)
-                files[path].Methods.Add(node);
-        }
-
-        var selectedPaths = new List<string>();
-        var selectedMethods = new Dictionary<string, List<GraphSearchMethod>>(StringComparer.Ordinal);
-        var matchedFiles = new HashSet<string>(StringComparer.Ordinal);
-        var count = 0;
-        foreach (var exact in new[] { true, false })
-        {
-            foreach (var (path, file) in files)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (Matches(Path.GetFileNameWithoutExtension(path), exact))
-                {
-                    if (count == SearchMatchLimit)
-                        return BuildResult(true);
-
-                    Select(path);
-                    matchedFiles.Add(path);
-                    count++;
-                }
-
-                foreach (var method in file.Methods)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (!Matches(method.Name!, exact))
-                        continue;
-
-                    if (count == SearchMatchLimit)
-                        return BuildResult(true);
-
-                    Select(path).Add(new GraphSearchMethod(method.Name!, method.Id));
-                    count++;
-                }
-            }
-        }
-
-        return BuildResult(false);
-
-        void AddFile(string path, IReadOnlyList<string> namespaces)
-        {
-            if (!files.TryGetValue(path, out var file))
-                files[path] = file = ([], new HashSet<string>(StringComparer.Ordinal), []);
-
-            foreach (var ns in namespaces)
-                if (file.NamespaceSet.Add(ns))
-                    file.Namespaces.Add(ns);
-        }
-
-        bool Matches(string name, bool exact)
-        {
-            var isExact = queries.Any(q => name.Equals(q, StringComparison.OrdinalIgnoreCase));
-            return exact ? isExact : !isExact && queries.Any(q => name.Contains(q, StringComparison.OrdinalIgnoreCase));
-        }
-
-        List<GraphSearchMethod> Select(string path)
-        {
-            if (!selectedMethods.TryGetValue(path, out var methods))
-            {
-                selectedMethods[path] = methods = [];
-                selectedPaths.Add(path);
-            }
-
-            return methods;
-        }
-
-        GraphSearchResult BuildResult(bool truncated) => new(
-            selectedPaths.Select(path => new GraphSearchFile(path, files[path].Namespaces, matchedFiles.Contains(path), selectedMethods[path])).ToList(),
-            truncated);
-    }
+    public GraphSearchResult Search(IReadOnlyList<string> queries, CancellationToken ct = default) =>
+        _state.SearchIndex.Search(queries, SearchMatchLimit, ct);
 
     public string Serialize()
     {
@@ -497,16 +565,17 @@ public class GraphStore
     }
 
     private static IReadOnlyList<string> BuildPath(
-        string source,
-        string target,
-        IReadOnlyDictionary<string, string> previous)
+        GraphNode[] nodes,
+        int sourceIdx,
+        int targetIdx,
+        int[] previous)
     {
-        var path = new List<string> { target };
-        var current = target;
-        while (current != source)
+        var path = new List<string> { nodes[targetIdx].Id };
+        var current = targetIdx;
+        while (current != sourceIdx)
         {
             current = previous[current];
-            path.Add(current);
+            path.Add(nodes[current].Id);
         }
 
         path.Reverse();
