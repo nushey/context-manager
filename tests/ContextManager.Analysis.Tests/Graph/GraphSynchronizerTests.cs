@@ -675,4 +675,142 @@ public class GraphSynchronizerTests : FixtureTest
 
         Assert.IsNull(await CreateSynchronizer(new GraphRegistry()).SynchronizeAsync(missing, reevaluate: false));
     }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task CleanWatcher_AllowsConcurrentReadsWithoutBlockingOnWriterLock()
+    {
+        var directory = CopyFixture();
+        var registry = new GraphRegistry();
+        var synchronizer = CreateSynchronizer(registry);
+        var initial = await SyncAsync(synchronizer, directory);
+        var watcher = synchronizer.GetWatcher(Sln(directory));
+        Assert.IsNotNull(watcher);
+        Assert.IsTrue(watcher.IsActive);
+        Assert.IsFalse(watcher.IsDirty);
+
+        using var writerHold = await registry.AcquireWriterAsync(Sln(directory), CancellationToken.None);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var reads = await Task.WhenAll(
+            Enumerable.Range(0, 8)
+                .Select(_ => synchronizer.SynchronizeAsync(Sln(directory), reevaluate: false, cts.Token)));
+
+        foreach (var read in reads)
+        {
+            Assert.IsNotNull(read);
+            Assert.AreEqual(initial.Graph.Revision, read.Graph.Revision);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(180_000)]
+    public async Task FreshnessWatcher_IgnoresContextManagerEventsAndMarksDirtyOnSourceEdit()
+    {
+        var directory = CopyFixture();
+        var synchronizer = CreateSynchronizer(new GraphRegistry());
+        var initial = await SyncAsync(synchronizer, directory);
+        var watcher = synchronizer.GetWatcher(Sln(directory));
+        Assert.IsNotNull(watcher);
+        Assert.IsTrue(watcher.IsActive);
+        Assert.IsFalse(watcher.IsDirty);
+
+        var marker = Path.Combine(directory, ".context-manager", "transient.tmp");
+        File.WriteAllText(marker, "ignore-me");
+        File.Delete(marker);
+        await Task.Delay(100);
+        Assert.IsFalse(watcher.IsDirty, "Writes inside .context-manager must not dirty the watcher.");
+
+        Edit(directory, "Independent/Standalone.cs", "        Helper();\n", "");
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!watcher.IsDirty && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+
+        Assert.IsTrue(watcher.IsDirty, "Source file edits must mark the watcher dirty.");
+    }
+
+    [TestMethod]
+    public void FreshnessWatcher_DegradesGracefullyWhenCreationFails()
+    {
+        var directory = NewTempDirectory();
+        var sln = Path.Combine(directory, "Test.sln");
+        File.WriteAllText(sln, "");
+        var baseline = new GraphBaseline(sln, [], [], [], false);
+
+        using var watcher = GraphFreshnessWatcher.CreateForBaseline(
+            baseline,
+            (_, _) => throw new IOException("Simulated OS watcher failure"));
+
+        Assert.IsFalse(watcher.IsActive);
+        Assert.IsTrue(watcher.IsDirty);
+        Assert.IsFalse(watcher.IsCleanFor("rev1"));
+    }
+
+    [TestMethod]
+    public void Freshness_PrunesIgnoredDirectoriesAndCollapsesNestedRoots()
+    {
+        var root = NewTempDirectory();
+        var sub = Path.Combine(root, "Sub");
+        Directory.CreateDirectory(sub);
+        foreach (var ignored in new[] { "obj", "bin", ".git", ".vs", "node_modules" })
+        {
+            var dir = Path.Combine(root, ignored, "Nested");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "Ignored.cs"), "class Ignored {}");
+        }
+
+        var rootCs = Path.Combine(root, "Real.cs");
+        var subCs = Path.Combine(sub, "Child.cs");
+        var genCs = Path.Combine(root, "Auto.g.cs");
+        File.WriteAllText(rootCs, "class Real {}");
+        File.WriteAllText(subCs, "class Child {}");
+        File.WriteAllText(genCs, "class Auto {}");
+
+        var collapsed = GraphWorkspaceSession.CollapseNestedDirectories([sub, root, Path.Combine(root, "Sub")]);
+        CollectionAssert.AreEqual(new[] { Path.GetFullPath(root) }, collapsed.ToArray());
+
+        var candidates = GraphWorkspaceSession.ScanCandidateFiles(
+            [Path.Combine(root, "App.csproj"), Path.Combine(sub, "Sub.csproj")],
+            [sub],
+            notAfterUtc: null);
+
+        CollectionAssert.AreEqual(
+            new[] { Path.GetFullPath(rootCs), Path.GetFullPath(subCs) }.Order(StringComparer.Ordinal).ToArray(),
+            candidates.ToArray());
+    }
+
+    [TestMethod]
+    public void ScanInputs_ObjFilesWrittenAfterEvaluationStart_KeepNonEmptyChecksums()
+    {
+        var root = NewTempDirectory();
+        var sln = Path.Combine(root, "App.sln");
+        var projDir = Path.Combine(root, "App");
+        var objDir = Path.Combine(projDir, "obj");
+        Directory.CreateDirectory(objDir);
+        var csproj = Path.Combine(projDir, "App.csproj");
+        var assets = Path.Combine(objDir, "project.assets.json");
+        var nugetProps = Path.Combine(objDir, "App.csproj.nuget.g.props");
+
+        File.WriteAllText(sln, "");
+        File.WriteAllText(csproj, "<Project />");
+        File.WriteAllText(assets, "{}");
+        File.WriteAllText(nugetProps, "<Project />");
+
+        var evaluationStart = DateTime.UtcNow.AddMinutes(-5);
+        File.SetLastWriteTimeUtc(sln, evaluationStart.AddMinutes(-1));
+        File.SetLastWriteTimeUtc(csproj, evaluationStart.AddMinutes(-1));
+        File.SetLastWriteTimeUtc(assets, evaluationStart.AddMinutes(1));
+        File.SetLastWriteTimeUtc(nugetProps, evaluationStart.AddMinutes(1));
+
+        var inputs = GraphWorkspaceSession.ScanInputs(sln, [csproj], [nugetProps], [], evaluationStart);
+
+        var assetsEntry = inputs.Single(i => i.Path == Path.GetFullPath(assets));
+        var propsEntry = inputs.Single(i => i.Path == Path.GetFullPath(nugetProps));
+        Assert.IsFalse(string.IsNullOrEmpty(assetsEntry.Checksum), "obj/project.assets.json must not be poisoned with empty checksum.");
+        Assert.IsNotNull(assetsEntry.Length);
+        Assert.IsNotNull(assetsEntry.LastWriteTimeUtcTicks);
+        Assert.IsFalse(string.IsNullOrEmpty(propsEntry.Checksum), "obj/*.nuget.g.props must not be poisoned with empty checksum.");
+        Assert.IsNotNull(propsEntry.Length);
+        Assert.IsNotNull(propsEntry.LastWriteTimeUtcTicks);
+    }
 }

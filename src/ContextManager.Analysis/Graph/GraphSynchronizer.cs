@@ -6,10 +6,14 @@ namespace ContextManager.Analysis.Graph;
 
 public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
 {
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     private readonly GraphBuilder _builder;
     private readonly GraphRegistry _registry;
     private readonly Action _ensureMsBuildRegistered;
-    private readonly ConcurrentDictionary<string, GraphWorkspaceSession> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, GraphWorkspaceSession> _sessions = new(PathComparer);
+    private readonly ConcurrentDictionary<string, GraphFreshnessWatcher> _watchers = new(PathComparer);
 
     public GraphSynchronizer(GraphBuilder builder, GraphRegistry registry, Action ensureMsBuildRegistered)
     {
@@ -25,9 +29,19 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         if (!File.Exists(solutionPath) && !File.Exists(graphPath))
             return null;
 
+        if (!reevaluate && TryGetCleanSnapshot(solutionPath, graphPath, out var clean))
+            return clean;
+
         using var writer = await _registry.AcquireWriterAsync(solutionPath, ct);
+
+        if (!reevaluate && TryGetCleanSnapshot(solutionPath, graphPath, out clean))
+            return clean;
+
         return await SynchronizeLockedAsync(solutionPath, graphPath, reevaluate, ct);
     }
+
+    internal GraphFreshnessWatcher? GetWatcher(string solutionPath) =>
+        _watchers.GetValueOrDefault(Path.GetFullPath(GraphRegistry.GetGraphPath(solutionPath)));
 
     public void Dispose()
     {
@@ -35,16 +49,59 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
             session.Dispose();
 
         _sessions.Clear();
+
+        foreach (var watcher in _watchers.Values)
+            watcher.Dispose();
+
+        _watchers.Clear();
+    }
+
+    private bool TryGetCleanSnapshot(string solutionPath, string graphPath, out GraphSyncResult result)
+    {
+        result = default!;
+        if (!_watchers.TryGetValue(graphPath, out var watcher) || !watcher.IsActive || watcher.IsDirty)
+            return false;
+
+        GraphStore? store;
+        try
+        {
+            store = _registry.TryLoad(solutionPath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (store is null)
+            return false;
+
+        var current = store.Capture();
+        if (!current.HasSearchMetadata || current.Baseline is not { } baseline)
+            return false;
+
+        if (!watcher.IsCleanFor(current.Revision))
+            return false;
+
+        result = new GraphSyncResult(current, Report(baseline, current));
+        return true;
     }
 
     private async Task<GraphSyncResult> SynchronizeLockedAsync(string solutionPath, string graphPath, bool reevaluate, CancellationToken ct)
     {
         var phase = "graph_load";
         GraphWorkspaceSession? opened = null;
+        GraphFreshnessWatcher? watcher = null;
+        var scanCompleted = false;
         try
         {
             var current = _registry.TryLoad(solutionPath)?.Capture() ?? new GraphStore();
             var baseline = current.HasSearchMetadata ? current.Baseline : null;
+
+            if (baseline is not null && !reevaluate)
+            {
+                watcher = EnsureWatcher(graphPath, baseline);
+                watcher.BeginScan();
+            }
 
             phase = "freshness";
             var freshness = baseline is null || reevaluate
@@ -53,6 +110,8 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
 
             if (!freshness.EvaluationChanged && freshness.ChangedFiles.Count == 0)
             {
+                watcher!.CompleteScan(current.Revision);
+                scanCompleted = true;
                 return new GraphSyncResult(current, Report(baseline!, current));
             }
 
@@ -72,7 +131,13 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
             }
             else
             {
-                opened = await GraphWorkspaceSession.OpenAsync(solutionPath, ct);
+                RemoveWatcher(graphPath);
+                watcher = null;
+                opened = await GraphWorkspaceSession.OpenAsync(solutionPath, ct, () =>
+                {
+                    watcher = CreateSolutionWatcher(graphPath, solutionPath);
+                    watcher.BeginScan();
+                });
                 solution = opened.Solution;
                 selection = await opened.SelectChangedProjectsAsync(baseline, ct);
             }
@@ -149,6 +214,8 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                 active.Advance(solution, current.Revision);
                 Adopt(graphPath, active);
                 opened = null;
+                CompleteWatcherForBaseline(graphPath, watcher!, newBaseline, current.Revision);
+                scanCompleted = true;
                 return new GraphSyncResult(current, Report(newBaseline, current));
             }
 
@@ -165,6 +232,8 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
             active.Advance(solution, candidate.Revision);
             Adopt(graphPath, active);
             opened = null;
+            CompleteWatcherForBaseline(graphPath, watcher!, newBaseline, candidate.Revision);
+            scanCompleted = true;
             return new GraphSyncResult(candidate, report);
         }
         catch (Exception ex) when (ex is not GraphSyncException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
@@ -173,8 +242,67 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         }
         finally
         {
+            if (!scanCompleted)
+                watcher?.AbortScan();
+
             opened?.Dispose();
         }
+    }
+
+    private GraphFreshnessWatcher EnsureWatcher(string graphPath, GraphBaseline baseline)
+    {
+        var signature = GraphFreshnessWatcher.ComputeRootsSignature(baseline);
+        if (_watchers.TryGetValue(graphPath, out var existing) &&
+            existing.IsActive &&
+            string.Equals(existing.RootsSignature, signature, StringComparison.Ordinal))
+        {
+            return existing;
+        }
+
+        var created = GraphFreshnessWatcher.CreateForBaseline(baseline);
+        ReplaceWatcher(graphPath, created);
+        return created;
+    }
+
+    private GraphFreshnessWatcher CreateSolutionWatcher(string graphPath, string solutionPath)
+    {
+        var created = GraphFreshnessWatcher.CreateForSolutionDirectory(solutionPath);
+        ReplaceWatcher(graphPath, created);
+        return created;
+    }
+
+    private void RemoveWatcher(string graphPath)
+    {
+        if (_watchers.TryRemove(graphPath, out var previous))
+            previous.Dispose();
+    }
+
+    private void CompleteWatcherForBaseline(
+        string graphPath,
+        GraphFreshnessWatcher currentWatcher,
+        GraphBaseline newBaseline,
+        string? revision)
+    {
+        var hasUnstableInput = newBaseline.Inputs.Any(i => string.IsNullOrEmpty(i.Checksum) && File.Exists(i.Path));
+        var expectedSignature = GraphFreshnessWatcher.ComputeRootsSignature(newBaseline);
+        if (currentWatcher.IsActive && string.Equals(currentWatcher.RootsSignature, expectedSignature, StringComparison.Ordinal))
+        {
+            currentWatcher.CompleteScan(revision, forceDirty: hasUnstableInput);
+            return;
+        }
+
+        var wasDirtyDuringScan = currentWatcher.IsDirty;
+        var replacement = GraphFreshnessWatcher.CreateForBaseline(newBaseline);
+        replacement.CompleteScan(revision, forceDirty: wasDirtyDuringScan || hasUnstableInput);
+        ReplaceWatcher(graphPath, replacement);
+    }
+
+    private void ReplaceWatcher(string graphPath, GraphFreshnessWatcher watcher)
+    {
+        if (_watchers.TryGetValue(graphPath, out var previous) && !ReferenceEquals(previous, watcher))
+            previous.Dispose();
+
+        _watchers[graphPath] = watcher;
     }
 
     private void Adopt(string graphPath, GraphWorkspaceSession session)
