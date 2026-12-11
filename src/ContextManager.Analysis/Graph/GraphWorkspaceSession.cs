@@ -25,7 +25,8 @@ public sealed class GraphWorkspaceSession : IDisposable
         bool hasWorkspaceFailures,
         IReadOnlyList<GraphTrackedFile> inputs,
         IReadOnlyList<string> candidateFiles,
-        IReadOnlyList<string> sourceRoots)
+        IReadOnlyList<string> sourceRoots,
+        DateTime evaluationStartedUtc)
     {
         _workspace = workspace;
         SolutionPath = solutionPath;
@@ -34,6 +35,7 @@ public sealed class GraphWorkspaceSession : IDisposable
         Inputs = inputs;
         CandidateFiles = candidateFiles;
         SourceRoots = sourceRoots;
+        EvaluationStartedUtc = evaluationStartedUtc;
     }
 
     public string SolutionPath { get; }
@@ -43,11 +45,15 @@ public sealed class GraphWorkspaceSession : IDisposable
     public IReadOnlyList<string> CandidateFiles { get; }
     public IReadOnlyList<string> SourceRoots { get; }
     public string? Revision { get; private set; }
+    internal DateTime EvaluationStartedUtc { get; }
 
-    public static async Task<GraphWorkspaceSession> OpenAsync(
+    public static Task<GraphWorkspaceSession> OpenAsync(string solutionPath, CancellationToken ct) =>
+        OpenAsync(solutionPath, beforeDiskScan: null, ct);
+
+    internal static async Task<GraphWorkspaceSession> OpenAsync(
         string solutionPath,
-        CancellationToken ct,
-        Action? beforeDiskScan = null)
+        Action? beforeDiskScan,
+        CancellationToken ct)
     {
         var evaluationStartedUtc = DateTime.UtcNow;
         var workspace = MSBuildWorkspace.Create();
@@ -67,7 +73,7 @@ public sealed class GraphWorkspaceSession : IDisposable
             var configs = new Dictionary<string, GraphTrackedFile>(StringComparer.Ordinal);
             foreach (var document in solution.Projects.SelectMany(p => p.AnalyzerConfigDocuments))
             {
-                var config = await TrackAsync(document, null, ct);
+                var config = await TrackAsync(document, null, evaluationStartedUtc, ct);
                 configs.TryAdd(config.Path, config);
             }
 
@@ -77,7 +83,15 @@ public sealed class GraphWorkspaceSession : IDisposable
                 .ToList();
             var candidates = ScanCandidateFiles(projectFiles, sourceRoots, evaluationStartedUtc);
 
-            return new GraphWorkspaceSession(workspace, solutionPath, solution, Volatile.Read(ref hasWorkspaceFailures) == 1, inputs, candidates, sourceRoots);
+            return new GraphWorkspaceSession(
+                workspace,
+                solutionPath,
+                solution,
+                Volatile.Read(ref hasWorkspaceFailures) == 1,
+                inputs,
+                candidates,
+                sourceRoots,
+                evaluationStartedUtc);
         }
         catch
         {
@@ -345,7 +359,7 @@ public sealed class GraphWorkspaceSession : IDisposable
         var changedKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var project in Solution.Projects)
         {
-            var state = await DescribeProjectAsync(project, false, null, ct);
+            var state = await DescribeProjectAsync(project, false, null, EvaluationStartedUtc, ct);
             describedStates[state.Key] = state;
             currentKeys.Add(state.Key);
             if (!previousByKey.TryGetValue(state.Key, out var old) || !SameEvaluation(old, state))
@@ -393,10 +407,18 @@ public sealed class GraphWorkspaceSession : IDisposable
     /// checksums come from the loaded texts, so they match exactly what was extracted.
     /// <paramref name="loaded"/> and <paramref name="extracted"/> carry extraction outcomes.
     /// </summary>
-    public static async Task<GraphProjectState> DescribeProjectAsync(
+    public static Task<GraphProjectState> DescribeProjectAsync(
         Project project,
         bool loaded,
         Func<string, bool>? extracted,
+        CancellationToken ct) =>
+        DescribeProjectAsync(project, loaded, extracted, statNotAfterUtc: null, ct);
+
+    internal static async Task<GraphProjectState> DescribeProjectAsync(
+        Project project,
+        bool loaded,
+        Func<string, bool>? extracted,
+        DateTime? statNotAfterUtc,
         CancellationToken ct)
     {
         var documents = new List<GraphTrackedFile>();
@@ -404,10 +426,10 @@ public sealed class GraphWorkspaceSession : IDisposable
         if (project.Language == LanguageNames.CSharp)
         {
             foreach (var document in project.Documents)
-                documents.Add(await TrackAsync(document, extracted, ct));
+                documents.Add(await TrackAsync(document, extracted, statNotAfterUtc, ct));
 
             foreach (var document in project.AdditionalDocuments)
-                additionalFiles.Add(await TrackAsync(document, null, ct));
+                additionalFiles.Add(await TrackAsync(document, null, statNotAfterUtc, ct));
         }
 
         return new GraphProjectState(
@@ -540,10 +562,23 @@ public sealed class GraphWorkspaceSession : IDisposable
         old.Documents.Select(d => (d.Path, d.Checksum)).SequenceEqual(current.Documents.Select(d => (d.Path, d.Checksum))) &&
         old.AdditionalFiles.Select(d => (d.Path, d.Checksum)).SequenceEqual(current.AdditionalFiles.Select(d => (d.Path, d.Checksum)));
 
-    private static async Task<GraphTrackedFile> TrackAsync(TextDocument document, Func<string, bool>? extracted, CancellationToken ct)
+    private static async Task<GraphTrackedFile> TrackAsync(
+        TextDocument document,
+        Func<string, bool>? extracted,
+        DateTime? statNotAfterUtc,
+        CancellationToken ct)
     {
         var path = Path.GetFullPath(document.FilePath ?? document.Name);
         var (length, ticks) = TryGetFileStat(path);
+        if (statNotAfterUtc is not null &&
+            !IsUnderObjDirectory(path) &&
+            ticks.HasValue &&
+            ticks.Value >= statNotAfterUtc.Value.Ticks)
+        {
+            length = null;
+            ticks = null;
+        }
+
         var text = await document.GetTextAsync(ct);
         return new GraphTrackedFile(path, Convert.ToHexString(text.GetChecksum().AsSpan()), extracted?.Invoke(path) ?? false, length, ticks);
     }
@@ -647,39 +682,25 @@ public sealed class GraphWorkspaceSession : IDisposable
             List<string>? dirConfigs = null;
             List<string>? dirBuilds = null;
 
-            var enumerable = new FileSystemEnumerable<(string FullPath, bool IsConfig, bool IsBuild)>(
+            var enumerable = new FileSystemEnumerable<(string? FullPath, bool IsConfig, bool IsBuild)>(
                 directory,
                 (ref FileSystemEntry entry) =>
                 {
-                    var name = entry.FileName;
-                    var isConfig = name.Equals(".editorconfig", PathComparison) ||
-                                   name.EndsWith(".globalconfig", PathComparison);
-                    var isBuild = includeBuild && (
-                        name.EndsWith(".props", PathComparison) ||
-                        name.EndsWith(".targets", PathComparison) ||
-                        name.Equals("global.json", PathComparison));
-                    return (entry.ToFullPath(), isConfig, isBuild);
-                },
-                options)
-            {
-                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
-                {
                     if (entry.IsDirectory)
-                        return false;
+                        return (null, false, false);
 
                     var name = entry.FileName;
-                    if (name.Equals(".editorconfig", PathComparison) || name.EndsWith(".globalconfig", PathComparison))
-                        return true;
-
-                    return includeBuild && (
-                        name.EndsWith(".props", PathComparison) ||
-                        name.EndsWith(".targets", PathComparison) ||
-                        name.Equals("global.json", PathComparison));
-                }
-            };
+                    var isConfig = IsConfigFileName(name);
+                    var isBuild = includeBuild && IsBuildFileName(name);
+                    return isConfig || isBuild ? (entry.ToFullPath(), isConfig, isBuild) : (null, false, false);
+                },
+                options);
 
             foreach (var match in enumerable)
             {
+                if (match.FullPath is null)
+                    continue;
+
                 if (match.IsConfig)
                 {
                     dirConfigs ??= [];
@@ -811,7 +832,16 @@ public sealed class GraphWorkspaceSession : IDisposable
     private static bool IsStable(string path, DateTime? notAfterUtc) =>
         notAfterUtc is null || File.GetLastWriteTimeUtc(path) < notAfterUtc.Value;
 
-    private static string TrimDirectorySeparator(string directory)
+    internal static bool IsConfigFileName(ReadOnlySpan<char> fileName) =>
+        fileName.Equals(".editorconfig", PathComparison) ||
+        fileName.EndsWith(".globalconfig", PathComparison);
+
+    internal static bool IsBuildFileName(ReadOnlySpan<char> fileName) =>
+        fileName.EndsWith(".props", PathComparison) ||
+        fileName.EndsWith(".targets", PathComparison) ||
+        fileName.Equals("global.json", PathComparison);
+
+    internal static string TrimDirectorySeparator(string directory)
     {
         var root = Path.GetPathRoot(directory);
         if (string.Equals(directory, root, PathComparison))

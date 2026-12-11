@@ -871,6 +871,7 @@ public class GraphSynchronizerTests : FixtureTest
 
             var traceOutput = enabledWriter.ToString();
             StringAssert.Contains(traceOutput, "[context-manager:trace] sync");
+            StringAssert.Contains(traceOutput, "watcher=");
             StringAssert.Contains(traceOutput, "path=cold");
             StringAssert.Contains(traceOutput, "path=clean");
 
@@ -886,5 +887,49 @@ public class GraphSynchronizerTests : FixtureTest
             Console.SetError(previousError);
             Environment.SetEnvironmentVariable("CONTEXT_MANAGER_TRACE", previousTrace);
         }
+    }
+
+    [TestMethod]
+    public void FreshnessWatcher_IsClean_IsFalseWhileScanning()
+    {
+        var directory = NewTempDirectory();
+        var sln = Path.Combine(directory, "Test.sln");
+        File.WriteAllText(sln, "");
+        using var watcher = GraphFreshnessWatcher.CreateForSolutionDirectory(sln);
+        Assert.IsTrue(watcher.IsActive);
+
+        watcher.BeginScan();
+        Assert.IsFalse(watcher.IsDirty);
+        Assert.IsFalse(watcher.IsClean, "IsClean must be false while a scan is in progress.");
+
+        watcher.CompleteScan("rev-1");
+        Assert.IsTrue(watcher.IsClean);
+        Assert.IsTrue(watcher.IsCleanFor("rev-1"));
+    }
+
+    [TestMethod]
+    public async Task DescribeProjectAsync_WithStatNotAfterUtc_OmitsStatForRecentlyModifiedFile()
+    {
+        var directory = NewTempDirectory();
+        var filePath = Path.Combine(directory, "Edited.cs");
+        File.WriteAllText(filePath, "public class Edited {}");
+        var scanStart = DateTime.UtcNow.AddMinutes(-1);
+        File.SetLastWriteTimeUtc(filePath, scanStart.AddSeconds(10));
+
+        using var workspace = new Microsoft.CodeAnalysis.AdhocWorkspace();
+        var project = workspace.AddProject("P", Microsoft.CodeAnalysis.LanguageNames.CSharp);
+        project = workspace.AddDocument(Microsoft.CodeAnalysis.DocumentInfo.Create(
+            Microsoft.CodeAnalysis.DocumentId.CreateNewId(project.Id),
+            "Edited.cs",
+            loader: Microsoft.CodeAnalysis.TextLoader.From(Microsoft.CodeAnalysis.TextAndVersion.Create(
+                Microsoft.CodeAnalysis.Text.SourceText.From("public class Edited {}", System.Text.Encoding.UTF8, Microsoft.CodeAnalysis.Text.SourceHashAlgorithm.Sha256),
+                Microsoft.CodeAnalysis.VersionStamp.Default)),
+            filePath: filePath)).Project;
+
+        var state = await GraphWorkspaceSession.DescribeProjectAsync(project, true, _ => true, scanStart, CancellationToken.None);
+
+        var tracked = state.Documents.Single();
+        Assert.IsNull(tracked.Length);
+        Assert.IsNull(tracked.LastWriteTimeUtcTicks);
     }
 }

@@ -1096,4 +1096,34 @@ public class GraphStoreTests
         ], EmptyBaseline);
         Assert.IsFalse(missingNodeName.HasSearchMetadata);
     }
+
+    [TestMethod]
+    public void Deserialize_NegativeStringLength_ThrowsInvalidDataExceptionAndPreservesGraph()
+    {
+        var store = BuildSampleGraph();
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write((byte)'C');
+            writer.Write((byte)'M');
+            writer.Write((byte)'G');
+            writer.Write((byte)'B');
+            writer.Write(1);
+            writer.Write(1);
+            writer.Write7BitEncodedInt(-5);
+        }
+
+        Assert.ThrowsExactly<InvalidDataException>(() => store.Deserialize(stream.ToArray()));
+        Assert.AreEqual(4, store.NodeCount);
+    }
+
+    [TestMethod]
+    public void Search_PreCancelledToken_ThrowsOperationCanceledException()
+    {
+        var store = BuildSampleGraph();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.ThrowsExactly<OperationCanceledException>(() => store.Search(["Alpha"], cts.Token));
+    }
 }

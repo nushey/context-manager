@@ -252,7 +252,7 @@ internal static class GraphBinaryCodec
             var stringCount = ReadValidatedCount(reader, stream, minBytesPerElement: 1);
             var stringPool = new string[stringCount];
             for (var i = 0; i < stringCount; i++)
-                stringPool[i] = reader.ReadString();
+                stringPool[i] = ReadValidatedString(reader, stream);
 
             var nodeCount = ReadValidatedCount(reader, stream, minBytesPerElement: 20);
             var nodePool = new GraphNode[nodeCount];
@@ -343,6 +343,25 @@ internal static class GraphBinaryCodec
         {
             throw new InvalidDataException("Corrupt or truncated graph binary.", ex);
         }
+    }
+
+    private static string ReadValidatedString(BinaryReader reader, Stream stream)
+    {
+        var byteLength = reader.Read7BitEncodedInt();
+        if (byteLength < 0)
+            throw new InvalidDataException($"Negative string length in graph binary: {byteLength}.");
+
+        if (byteLength == 0)
+            return string.Empty;
+
+        if (stream.CanSeek && byteLength > stream.Length - stream.Position)
+            throw new InvalidDataException($"String length {byteLength} exceeds remaining stream bytes.");
+
+        var bytes = reader.ReadBytes(byteLength);
+        if (bytes.Length != byteLength)
+            throw new InvalidDataException("Unexpected end of stream while reading graph binary string.");
+
+        return Encoding.UTF8.GetString(bytes);
     }
 
     private static void WriteIntArray(BinaryWriter writer, int[] values)

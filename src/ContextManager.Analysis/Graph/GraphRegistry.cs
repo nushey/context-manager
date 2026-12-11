@@ -49,7 +49,7 @@ public class GraphRegistry
                     graphPath,
                     FileMode.Open,
                     FileAccess.Read,
-                    FileShare.Read | FileShare.Delete,
+                    FileShare.ReadWrite | FileShare.Delete,
                     StreamBufferSize,
                     FileOptions.SequentialScan);
                 entry.Store.ReadFrom(stream);

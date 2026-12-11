@@ -72,7 +72,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
     private bool TryGetCleanSnapshot(string solutionPath, string graphPath, out GraphSyncResult result)
     {
         result = default!;
-        if (!_watchers.TryGetValue(graphPath, out var watcher) || !watcher.IsActive || watcher.IsDirty)
+        if (!_watchers.TryGetValue(graphPath, out var watcher) || !watcher.IsClean)
             return false;
 
         GraphStore? store;
@@ -111,7 +111,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         GraphWorkspaceSession? opened = null;
         GraphFreshnessWatcher? watcher = null;
         var scanCompleted = false;
-        double loadMs = 0, freshnessMs = 0, evalMs = 0, extractMs = 0, stageMs = 0, persistMs = 0;
+        double loadMs = 0, watcherMs = 0, freshnessMs = 0, evalMs = 0, extractMs = 0, stageMs = 0, persistMs = 0;
         try
         {
             var phaseStart = trace ? Stopwatch.GetTimestamp() : 0;
@@ -122,8 +122,12 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
 
             if (baseline is not null && !reevaluate)
             {
+                if (trace)
+                    phaseStart = Stopwatch.GetTimestamp();
                 watcher = EnsureWatcher(graphPath, baseline);
                 watcher.BeginScan();
+                if (trace)
+                    watcherMs += Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds;
             }
 
             phase = "freshness";
@@ -140,7 +144,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                 watcher!.CompleteScan(current.Revision);
                 scanCompleted = true;
                 if (trace)
-                    WriteTrace(solutionPath, "fresh", totalStart, loadMs, freshnessMs);
+                    WriteTrace(solutionPath, "fresh", totalStart, loadMs, watcherMs, freshnessMs);
                 return new GraphSyncResult(current, Report(baseline!, current));
             }
 
@@ -152,14 +156,16 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                 phaseStart = Stopwatch.GetTimestamp();
             _sessions.TryGetValue(graphPath, out var session);
             var warm = !freshness.EvaluationChanged && session is not null &&
-                       session.Revision == current.Revision && session.SolutionPath == solutionPath;
+                       session.Revision == current.Revision && PathComparer.Equals(session.SolutionPath, solutionPath);
 
             Solution solution;
             IReadOnlyDictionary<ProjectId, IReadOnlySet<DocumentId>?> selection;
             IReadOnlySet<ProjectId> touchedProjects;
             IReadOnlyDictionary<string, GraphProjectState> describedStates;
+            DateTime statNotAfterUtc;
             if (warm)
             {
+                statNotAfterUtc = DateTime.UtcNow;
                 (solution, selection, touchedProjects) = await session!.ApplyTextChangesAsync(freshness.ChangedFiles, ct);
                 describedStates = new Dictionary<string, GraphProjectState>(StringComparer.Ordinal);
             }
@@ -167,11 +173,12 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
             {
                 RemoveWatcher(graphPath);
                 watcher = null;
-                opened = await GraphWorkspaceSession.OpenAsync(solutionPath, ct, () =>
+                opened = await GraphWorkspaceSession.OpenAsync(solutionPath, () =>
                 {
                     watcher = CreateSolutionWatcher(graphPath, solutionPath);
                     watcher.BeginScan();
-                });
+                }, ct);
+                statNotAfterUtc = opened.EvaluationStartedUtc;
                 solution = opened.Solution;
                 (selection, describedStates) = await opened.SelectChangedProjectsAsync(baseline, ct);
                 touchedProjects = new HashSet<ProjectId>();
@@ -205,7 +212,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                     else if (warm && previousStates.TryGetValue(projectKey, out var previousNonCSharp))
                         projectStates.Add(previousNonCSharp);
                     else
-                        projectStates.Add(await GraphWorkspaceSession.DescribeProjectAsync(project, false, null, ct));
+                        projectStates.Add(await GraphWorkspaceSession.DescribeProjectAsync(project, false, null, statNotAfterUtc, ct));
                     continue;
                 }
 
@@ -249,7 +256,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                 else if (warm && !isSelected && !touchedProjects.Contains(project.Id) && previousStates.TryGetValue(projectKey, out var untouched))
                     projectStates.Add(untouched);
                 else
-                    projectStates.Add(await GraphWorkspaceSession.DescribeProjectAsync(project, loaded, extractedPaths.Contains, ct));
+                    projectStates.Add(await GraphWorkspaceSession.DescribeProjectAsync(project, loaded, extractedPaths.Contains, statNotAfterUtc, ct));
             }
             if (trace)
                 extractMs = Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds;
@@ -266,10 +273,14 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
                 active.Advance(solution, current.Revision);
                 Adopt(graphPath, active);
                 opened = null;
+                if (trace)
+                    phaseStart = Stopwatch.GetTimestamp();
                 CompleteWatcherForBaseline(graphPath, watcher!, newBaseline, current.Revision);
+                if (trace)
+                    watcherMs += Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds;
                 scanCompleted = true;
                 if (trace)
-                    WriteTrace(solutionPath, warm ? "warm_noop" : "cold_noop", totalStart, loadMs, freshnessMs, evalMs, extractMs);
+                    WriteTrace(solutionPath, warm ? "warm_noop" : "cold_noop", totalStart, loadMs, watcherMs, freshnessMs, evalMs, extractMs);
                 return new GraphSyncResult(current, Report(newBaseline, current));
             }
 
@@ -294,10 +305,14 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
             active.Advance(solution, candidate.Revision);
             Adopt(graphPath, active);
             opened = null;
+            if (trace)
+                phaseStart = Stopwatch.GetTimestamp();
             CompleteWatcherForBaseline(graphPath, watcher!, newBaseline, candidate.Revision);
+            if (trace)
+                watcherMs += Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds;
             scanCompleted = true;
             if (trace)
-                WriteTrace(solutionPath, warm ? "warm" : "cold", totalStart, loadMs, freshnessMs, evalMs, extractMs, stageMs, persistMs);
+                WriteTrace(solutionPath, warm ? "warm" : "cold", totalStart, loadMs, watcherMs, freshnessMs, evalMs, extractMs, stageMs, persistMs);
             return new GraphSyncResult(candidate, report);
         }
         catch (Exception ex) when (ex is not GraphSyncException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
@@ -348,16 +363,20 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         string? revision)
     {
         var hasUnstableInput = newBaseline.Inputs.Any(i => string.IsNullOrEmpty(i.Checksum) && File.Exists(i.Path));
+        var hasUnstableTrackedFile = newBaseline.Projects
+            .SelectMany(p => p.Documents.Concat(p.AdditionalFiles))
+            .Any(f => (!f.Length.HasValue || !f.LastWriteTimeUtcTicks.HasValue) && File.Exists(f.Path));
+        var forceDirty = hasUnstableInput || hasUnstableTrackedFile;
         var expectedSignature = GraphFreshnessWatcher.ComputeRootsSignature(newBaseline);
         if (currentWatcher.IsActive && string.Equals(currentWatcher.RootsSignature, expectedSignature, StringComparison.Ordinal))
         {
-            currentWatcher.CompleteScan(revision, forceDirty: hasUnstableInput);
+            currentWatcher.CompleteScan(revision, forceDirty: forceDirty);
             return;
         }
 
-        var wasDirtyDuringScan = currentWatcher.IsDirty;
         var replacement = GraphFreshnessWatcher.CreateForBaseline(newBaseline);
-        replacement.CompleteScan(revision, forceDirty: wasDirtyDuringScan || hasUnstableInput);
+        var wasDirtyDuringScan = currentWatcher.IsDirty;
+        replacement.CompleteScan(revision, forceDirty: wasDirtyDuringScan || forceDirty);
         ReplaceWatcher(graphPath, replacement);
     }
 
@@ -490,6 +509,7 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         string path,
         long totalStart,
         double loadMs = 0,
+        double watcherMs = 0,
         double freshnessMs = 0,
         double evalMs = 0,
         double extractMs = 0,
@@ -497,8 +517,8 @@ public sealed class GraphSynchronizer : IGraphSynchronizer, IDisposable
         double persistMs = 0)
     {
         var totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
-        Console.Error.WriteLine(
-            $"[context-manager:trace] sync solution={Path.GetFileName(solutionPath)} path={path} total={totalMs:F2}ms load={loadMs:F2}ms freshness={freshnessMs:F2}ms eval={evalMs:F2}ms extract={extractMs:F2}ms stage={stageMs:F2}ms persist={persistMs:F2}ms");
+        Console.Error.WriteLine(FormattableString.Invariant(
+            $"[context-manager:trace] sync solution={Path.GetFileName(solutionPath)} path={path} total={totalMs:F2}ms load={loadMs:F2}ms watcher={watcherMs:F2}ms freshness={freshnessMs:F2}ms eval={evalMs:F2}ms extract={extractMs:F2}ms stage={stageMs:F2}ms persist={persistMs:F2}ms"));
     }
 
     private static GraphBuildResult Report(GraphBaseline baseline, GraphStore graph)

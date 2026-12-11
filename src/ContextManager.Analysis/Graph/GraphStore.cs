@@ -522,8 +522,11 @@ public class GraphStore
         return [];
     }
 
-    public GraphSearchResult Search(IReadOnlyList<string> queries, CancellationToken ct = default) =>
-        _state.SearchIndex.Search(queries, SearchMatchLimit, ct);
+    public GraphSearchResult Search(IReadOnlyList<string> queries, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return _state.SearchIndex.Search(queries, SearchMatchLimit, ct);
+    }
 
     public void WriteTo(Stream stream)
     {

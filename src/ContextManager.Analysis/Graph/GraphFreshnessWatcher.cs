@@ -7,9 +7,6 @@ internal sealed class GraphFreshnessWatcher : IDisposable
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private static readonly StringComparison PathComparison =
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-
     private readonly List<FileSystemWatcher> _watchers;
     private int _dirty;
     private int _scanning;
@@ -28,6 +25,7 @@ internal sealed class GraphFreshnessWatcher : IDisposable
     public string RootsSignature { get; }
     public string? Revision => Volatile.Read(ref _revision);
     public bool IsDirty => !IsActive || Volatile.Read(ref _dirty) != 0;
+    public bool IsClean => IsActive && Volatile.Read(ref _scanning) == 0 && Volatile.Read(ref _dirty) == 0;
 
     public bool IsCleanFor(string? revision) =>
         IsActive &&
@@ -74,7 +72,7 @@ internal sealed class GraphFreshnessWatcher : IDisposable
     {
         var solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath));
         var recursiveRoots = !string.IsNullOrEmpty(solutionDir) && Directory.Exists(solutionDir)
-            ? new List<string> { TrimDirectorySeparator(solutionDir) }
+            ? new List<string> { GraphWorkspaceSession.TrimDirectorySeparator(solutionDir) }
             : new List<string>();
         var signature = BuildSignature(recursiveRoots, [], []);
         return Create(recursiveRoots, [], [], signature, watcherFactory);
@@ -99,11 +97,7 @@ internal sealed class GraphFreshnessWatcher : IDisposable
             return false;
 
         var fileName = Path.GetFileName(name.AsSpan());
-        return fileName.Equals(".editorconfig", PathComparison) ||
-               fileName.EndsWith(".globalconfig", PathComparison) ||
-               fileName.EndsWith(".props", PathComparison) ||
-               fileName.EndsWith(".targets", PathComparison) ||
-               fileName.Equals("global.json", PathComparison);
+        return GraphWorkspaceSession.IsConfigFileName(fileName) || GraphWorkspaceSession.IsBuildFileName(fileName);
     }
 
     public void Dispose()
@@ -264,7 +258,7 @@ internal sealed class GraphFreshnessWatcher : IDisposable
             if (string.IsNullOrEmpty(dir))
                 return;
 
-            dir = TrimDirectorySeparator(dir);
+            dir = GraphWorkspaceSession.TrimDirectorySeparator(dir);
             if (!Directory.Exists(dir) || IsCoveredByRecursive(dir, recursiveRoots))
                 return;
 
@@ -288,7 +282,7 @@ internal sealed class GraphFreshnessWatcher : IDisposable
         {
             for (var dir = startDirectory; !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
             {
-                var normalized = TrimDirectorySeparator(dir);
+                var normalized = GraphWorkspaceSession.TrimDirectorySeparator(dir);
                 if (!Directory.Exists(normalized) ||
                     IsCoveredByRecursive(normalized, recursiveRoots) ||
                     externalFileDirSet.Contains(normalized))
@@ -319,15 +313,6 @@ internal sealed class GraphFreshnessWatcher : IDisposable
                 return true;
 
         return false;
-    }
-
-    private static string TrimDirectorySeparator(string directory)
-    {
-        var root = Path.GetPathRoot(directory);
-        if (string.Equals(directory, root, PathComparison))
-            return directory;
-
-        return directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     private static string BuildSignature(
